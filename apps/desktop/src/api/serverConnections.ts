@@ -48,6 +48,11 @@ export function repairPrinterQueue(serverAddress: string, printerName: string): 
   return invoke("repair_printer_queue", { serverAddress, printerName });
 }
 
+/** Removes an installed native ShaPrint client queue from the local print spooler. */
+export function removePrinterQueue(serverAddress: string, printerName: string): Promise<ClientQueue> {
+  return invoke("remove_printer_queue", { serverAddress, printerName });
+}
+
 /** Lists recognised ShaPrint client queues from the current Windows spooler state. */
 export function listRecognisedClientQueues(): Promise<RecognisedClientQueue[]> {
   return invoke("list_recognised_client_queues");

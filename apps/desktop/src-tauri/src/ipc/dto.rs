@@ -181,6 +181,32 @@ impl From<&[LocalPrinter]> for LocalPrintersDto {
     }
 }
 
+/// Safe summary of an active or recent print job handled by the Server sharing endpoint.
+///
+/// Intentionally omits document names, document content, and Network Channel values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerPrintJobDto {
+    pub id: i32,
+    pub printer_name: String,
+    pub state: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub can_cancel: bool,
+}
+
+impl From<crate::adapters::ipps::ServerJobSnapshot> for ServerPrintJobDto {
+    fn from(job: crate::adapters::ipps::ServerJobSnapshot) -> Self {
+        Self {
+            id: job.id,
+            printer_name: job.printer_name,
+            state: job.state.to_owned(),
+            created_at_ms: job.created_at_ms,
+            updated_at_ms: job.updated_at_ms,
+            can_cancel: job.can_cancel,
+        }
+    }
+}
+
 /// A ShaPrint Client queue recognised by the local printer service.
 ///
 /// This DTO is shared by the headless Linux daemon and the desktop IPC commands, so it lives in

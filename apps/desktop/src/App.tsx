@@ -19,7 +19,12 @@ import { NetworkChannelPanel, useNetworkChannel } from "@/features/network-chann
 import { PrintFailuresPanel, usePrintFailures } from "@/features/print-failures";
 import { SoftwareUpdatesPanel } from "@/features/updates/components/SoftwareUpdatesPanel";
 import { UpdateNotice, useUpdates } from "@/features/updates";
-import { PrinterSharingPanel, usePrinterSharing } from "@/features/printer-sharing";
+import {
+  PrinterSharingPanel,
+  ServerPrintActivityPanel,
+  usePrinterSharing,
+  useServerPrintJobs,
+} from "@/features/printer-sharing";
 import {
   RuntimeStatusPanel,
   SystemDiagnosticsDialog,
@@ -88,6 +93,7 @@ function App() {
   const isUnreachable = runtime.unreachable;
   const clientProxyState = runtime.status?.services.find((s) => s.id === "client-proxy")?.state;
   const serverSharingState = runtime.status?.services.find((s) => s.id === "server-sharing")?.state;
+  const serverPrintJobs = useServerPrintJobs(page === "share" && serverSharingState === "running");
   const hasRunningPath = clientProxyState === "running" || serverSharingState === "running";
   const statusLabel = isUnreachable
     ? controlMode === "machine"
@@ -268,6 +274,10 @@ function App() {
                   sharing={sharing}
                   runtime={runtime}
                   networkChannel={networkChannel}
+                />
+                <ServerPrintActivityPanel
+                  activity={serverPrintJobs}
+                  sharingRunning={serverSharingState === "running"}
                 />
               </>
             ) : null}

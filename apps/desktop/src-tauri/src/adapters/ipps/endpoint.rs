@@ -5,10 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::application::SharedPrinterSource;
-use crate::domain::{ErrorCode, PrintFailure, PrinterName};
+use crate::domain::{AppError, ErrorCode, PrintFailure, PrinterName};
 
 use super::protocol::{
     job_attributes_response, job_response, jobs_response, managed_job_response, percent_decode,
@@ -50,6 +50,37 @@ impl Default for JobStoreState {
     }
 }
 
+/// Safe, privacy-preserving snapshot of a server print job for the Server UI.
+///
+/// Intentionally omits document names, document bytes, client credentials, and Network Channel values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerJobSnapshot {
+    pub id: i32,
+    pub printer_name: String,
+    pub state: &'static str,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub can_cancel: bool,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn state_label(state: i32) -> &'static str {
+    match state {
+        3 => "pending",
+        5 => "processing",
+        7 => "canceled",
+        8 => "aborted",
+        9 => "completed",
+        _ => "unknown",
+    }
+}
+
 #[derive(Debug)]
 struct StoredJob {
     entry: JobEntry,
@@ -57,7 +88,22 @@ struct StoredJob {
     settings: PrintSettings,
     document: Vec<u8>,
     created_at: Instant,
+    created_at_ms: u64,
+    updated_at_ms: u64,
     _pending_lease: Option<RequestLease>,
+}
+
+impl StoredJob {
+    fn to_snapshot(&self) -> ServerJobSnapshot {
+        ServerJobSnapshot {
+            id: self.entry.id,
+            printer_name: self.entry.printer_name.clone(),
+            state: state_label(self.entry.state),
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            can_cancel: self.entry.state == 3,
+        }
+    }
 }
 
 struct JobSubmission {
@@ -102,6 +148,7 @@ impl JobStore {
             document_count: 0,
             state: 3,
         };
+        let now_ms = now_unix_ms();
         state.jobs.insert(
             id,
             StoredJob {
@@ -110,10 +157,59 @@ impl JobStore {
                 settings,
                 document: Vec::new(),
                 created_at: Instant::now(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
                 _pending_lease: Some(lease),
             },
         );
         Ok(job)
+    }
+
+    /// Records a single-step `Print-Job` submission as currently processing so Server UI activity
+    /// covers both single-step (Android/basic IPP) and multi-step (Windows/CUPS) clients.
+    fn begin_direct(
+        &self,
+        host: &str,
+        printer: PrinterName,
+        settings: PrintSettings,
+    ) -> Option<i32> {
+        let mut state = self.inner.lock().ok()?;
+        Self::expire_locked(&mut state);
+        if state.jobs.len() >= MAX_TRACKED_JOBS {
+            let oldest_terminal = state
+                .jobs
+                .iter()
+                .filter(|(_, job)| matches!(job.entry.state, 7..=9))
+                .min_by_key(|(_, job)| job.created_at)
+                .map(|(id, _)| *id)?;
+            state.jobs.remove(&oldest_terminal);
+        }
+        let id = Self::next_id(&mut state).ok()?;
+        let printer_uri = entry(host, &printer, true).uri;
+        let now_ms = now_unix_ms();
+        let job = JobEntry {
+            id,
+            uri: format!("{printer_uri}/jobs/{id}"),
+            printer_uri,
+            printer_name: printer.as_str().to_owned(),
+            name: "ShaPrint job".to_owned(),
+            document_count: 1,
+            state: 5,
+        };
+        state.jobs.insert(
+            id,
+            StoredJob {
+                entry: job,
+                printer,
+                settings,
+                document: Vec::new(),
+                created_at: Instant::now(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                _pending_lease: None,
+            },
+        );
+        Some(id)
     }
 
     fn next_id(state: &mut JobStoreState) -> Result<i32, Status> {
@@ -194,6 +290,7 @@ impl JobStore {
             return Ok(None);
         }
         job.entry.state = 5;
+        job.updated_at_ms = now_unix_ms();
         Ok(Some(JobSubmission {
             entry: job.entry.clone(),
             printer: job.printer.clone(),
@@ -206,6 +303,7 @@ impl JobStore {
         let mut state = self.inner.lock().ok()?;
         let job = state.jobs.get_mut(&id)?;
         job.entry.state = state_value;
+        job.updated_at_ms = now_unix_ms();
         job.document.clear();
         job._pending_lease.take();
         Some(job.entry.clone())
@@ -222,9 +320,49 @@ impl JobStore {
             return Err(Status::NotPossible);
         }
         job.entry.state = 7;
+        job.updated_at_ms = now_unix_ms();
         job.document.clear();
         job._pending_lease.take();
         Ok(job.entry.clone())
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<ServerJobSnapshot> {
+        let Ok(mut state) = self.inner.lock() else {
+            return Vec::new();
+        };
+        Self::expire_locked(&mut state);
+        let mut jobs: Vec<ServerJobSnapshot> =
+            state.jobs.values().map(StoredJob::to_snapshot).collect();
+        jobs.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        jobs
+    }
+
+    pub(crate) fn cancel_by_id(&self, id: i32) -> Result<ServerJobSnapshot, AppError> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| AppError::internal("server job store lock is poisoned"))?;
+        Self::expire_locked(&mut state);
+        let job = state.jobs.get_mut(&id).ok_or_else(|| {
+            AppError::invalid_input(format!(
+                "print job #{id} was not found or has already expired"
+            ))
+        })?;
+        if job.entry.state != 3 {
+            return Err(AppError::invalid_state(format!(
+                "print job #{id} is already {} and can no longer be cancelled",
+                state_label(job.entry.state)
+            )));
+        }
+        job.entry.state = 7;
+        job.updated_at_ms = now_unix_ms();
+        job.document.clear();
+        job._pending_lease.take();
+        Ok(job.to_snapshot())
     }
 
     pub(crate) fn expire(&self) {
@@ -235,9 +373,11 @@ impl JobStore {
 
     pub(crate) fn abort_incomplete(&self) {
         if let Ok(mut state) = self.inner.lock() {
+            let now_ms = now_unix_ms();
             for job in state.jobs.values_mut() {
                 if matches!(job.entry.state, 3 | 5) {
                     job.entry.state = 8;
+                    job.updated_at_ms = now_ms;
                     job.document.clear();
                     job._pending_lease.take();
                 }
@@ -335,7 +475,7 @@ pub(super) async fn answer_job(
         channel,
         submitter,
         failures,
-        ..
+        jobs,
     } = context;
     let request = match Request::parse(&bytes) {
         Ok(request) => request,
@@ -467,14 +607,21 @@ pub(super) async fn answer_job(
 
     let document_start = request.document_start();
     drop(request);
+    let tracked_id = jobs.begin_direct(host, printer.clone(), settings.clone());
     let job = PrintJob::from_ipp_body(bytes, document_start, settings);
     let answer = match submitter.submit(&printer, job).await {
         Ok(job_id) => {
+            if let Some(tracked_id) = tracked_id {
+                jobs.finish(tracked_id, 9);
+            }
             let printer_uri = entry(host, &printer, true).uri;
             let job_uri = format!("{printer_uri}/jobs/{job_id}");
             job_response(request_id, version, job_id, &job_uri)
         }
         Err(error) => {
+            if let Some(tracked_id) = tracked_id {
+                jobs.finish(tracked_id, 8);
+            }
             let status = match error.code() {
                 ErrorCode::InvalidInput => Status::AttributesOrValuesNotSupported,
                 ErrorCode::Unsupported => Status::NotAcceptingJobs,
@@ -1331,5 +1478,65 @@ mod tests {
             job_settings(&req),
             Err(Status::AttributesOrValuesNotSupported)
         );
+    }
+
+    #[test]
+    fn job_store_snapshot_tracks_jobs_and_cancels_pending_without_exposing_document_names() {
+        let store = JobStore::default();
+        let tracker = crate::application::PrintJobTracker::new();
+        let mut lease = tracker.try_acquire_request().expect("lease");
+        assert!(lease.mark_print_job());
+
+        let pending = store
+            .create(
+                "127.0.0.1:48631",
+                PrinterName::parse("Epson L3210").expect("valid"),
+                Some("Confidential_Salary_2026.pdf"),
+                PrintSettings::default(),
+                lease,
+            )
+            .expect("created pending job");
+
+        let direct_id = store
+            .begin_direct(
+                "127.0.0.1:48631",
+                PrinterName::parse("HP LaserJet").expect("valid"),
+                PrintSettings::default(),
+            )
+            .expect("created direct job");
+        store.finish(direct_id, 9);
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        let debug_repr = format!("{snapshot:?}");
+        assert!(
+            !debug_repr.contains("Confidential_Salary_2026"),
+            "job snapshot must never expose document names"
+        );
+
+        let pending_snap = snapshot
+            .iter()
+            .find(|j| j.id == pending.id)
+            .expect("pending job present");
+        assert_eq!(pending_snap.state, "pending");
+        assert!(pending_snap.can_cancel);
+
+        let direct_snap = snapshot
+            .iter()
+            .find(|j| j.id == direct_id)
+            .expect("direct job present");
+        assert_eq!(direct_snap.state, "completed");
+        assert!(!direct_snap.can_cancel);
+
+        // Server admin can cancel a pending job
+        let canceled = store.cancel_by_id(pending.id).expect("cancels pending job");
+        assert_eq!(canceled.state, "canceled");
+        assert!(!canceled.can_cancel);
+
+        // Cancelling an already-completed job returns InvalidState
+        let err = store
+            .cancel_by_id(direct_id)
+            .expect_err("cannot cancel completed job");
+        assert_eq!(err.code(), ErrorCode::InvalidState);
     }
 }

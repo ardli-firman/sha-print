@@ -60,6 +60,14 @@ pub trait QueueInstaller: Send + Sync + 'static {
     fn repair(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
         self.install(request)
     }
+
+    /// Removes an existing ShaPrint queue from the local print spooler.
+    fn remove(&self, _request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+        Err(SetupFailure::new(
+            crate::domain::SetupFailureKind::Unsupported,
+            "removing a client printer queue is unavailable on this platform",
+        ))
+    }
 }
 
 impl ClientProxyState for RuntimeCoordinator {
@@ -164,6 +172,34 @@ impl QueueInstallation {
         Ok(ClientQueue::new(request, uri))
     }
 
+    /// Removes an installed ShaPrint client queue from the local spooler.
+    ///
+    /// Removal works even when the remote server is offline, forgotten, or the local proxy is
+    /// stopped so users can always clean up stale queues.
+    pub async fn remove(
+        &self,
+        server_address: &str,
+        printer: &str,
+    ) -> Result<ClientQueue, AppError> {
+        if !self.installer.is_available() {
+            return Err(AppError::unsupported(
+                "removing a native printer queue is only supported on Windows and Linux",
+            ));
+        }
+        let parsed_address =
+            crate::adapters::client_connections::ServerAddress::parse(server_address)?;
+        let printer = PrinterName::parse(printer)?;
+        let request = ClientQueueRequest::new(&parsed_address.normalized, printer)?;
+        let uri = self.installer.queue_uri(&request)?;
+        self.remove_elevated(&request).await?;
+        log::info!(
+            "removed native client queue={} server={}",
+            request.queue_name(),
+            request.server_address()
+        );
+        Ok(ClientQueue::new(request, uri))
+    }
+
     async fn recheck_repair_prerequisites(
         &self,
         request: &ClientQueueRequest,
@@ -262,6 +298,16 @@ impl QueueInstallation {
                 AppError::internal(format!("the setup action did not finish: {error}"))
             })?
     }
+
+    async fn remove_elevated(&self, request: &ClientQueueRequest) -> Result<(), AppError> {
+        let setup = Arc::clone(&self.setup);
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || setup.remove_queue(&request))
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("the setup action did not finish: {error}"))
+            })?
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +322,7 @@ mod tests {
     struct RecordingBroker {
         installed: Mutex<Vec<ClientQueueRequest>>,
         repaired: Mutex<Vec<ClientQueueRequest>>,
+        removed: Mutex<Vec<ClientQueueRequest>>,
         outcome: Option<SetupFailureKind>,
     }
 
@@ -284,6 +331,7 @@ mod tests {
             Arc::new(Self {
                 installed: Mutex::new(Vec::new()),
                 repaired: Mutex::new(Vec::new()),
+                removed: Mutex::new(Vec::new()),
                 outcome: Some(kind),
             })
         }
@@ -297,6 +345,13 @@ mod tests {
 
         fn repaired(&self) -> Vec<ClientQueueRequest> {
             self.repaired
+                .lock()
+                .map(|requests| requests.clone())
+                .unwrap_or_default()
+        }
+
+        fn removed(&self) -> Vec<ClientQueueRequest> {
+            self.removed
                 .lock()
                 .map(|requests| requests.clone())
                 .unwrap_or_default()
@@ -332,6 +387,17 @@ mod tests {
                 return Err(failure);
             }
             self.repaired
+                .lock()
+                .map_err(|_| SetupFailure::new(SetupFailureKind::Other, "lock poisoned"))?
+                .push(request.clone());
+            Ok(())
+        }
+
+        fn remove_queue(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+            if let Some(failure) = self.refusal() {
+                return Err(failure);
+            }
+            self.removed
                 .lock()
                 .map_err(|_| SetupFailure::new(SetupFailureKind::Other, "lock poisoned"))?
                 .push(request.clone());
@@ -931,5 +997,30 @@ mod tests {
 
         assert_eq!(error.code(), ErrorCode::Unsupported);
         assert!(error.message().contains("administrator permission"));
+    }
+
+    #[tokio::test]
+    async fn remove_works_even_when_proxy_is_stopped_and_server_is_offline() {
+        let broker = Arc::new(RecordingBroker::default());
+        let servers = FakeServers::failing("server is offline");
+        let installer = FakeInstaller::new();
+        let installation = installation(
+            Arc::clone(&broker),
+            Arc::clone(&servers),
+            Arc::clone(&installer),
+            false,
+        );
+
+        let removed = installation
+            .remove("10.0.0.5:48631", "Office Printer")
+            .await
+            .expect("remove must succeed without requiring proxy or live server");
+
+        assert_eq!(
+            removed.name().as_str(),
+            "Office Printer (ShaPrint 10.0.0.5-48631)"
+        );
+        assert_eq!(broker.removed().len(), 1);
+        assert_eq!(broker.removed()[0].printer().as_str(), "Office Printer");
     }
 }

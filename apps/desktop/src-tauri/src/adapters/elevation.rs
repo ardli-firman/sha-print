@@ -30,6 +30,8 @@ pub enum HelperRequest {
     InstallClientQueue(ClientQueueRequest),
     /// Recreate one existing native Windows queue to refresh its IPP capabilities.
     RepairClientQueue(ClientQueueRequest),
+    /// Remove one existing native Windows ShaPrint client queue.
+    RemoveClientQueue(ClientQueueRequest),
 }
 
 /// What a command line means for the executable.
@@ -62,9 +64,16 @@ fn parse_setup(arguments: &mut dyn Iterator<Item = &str>) -> CommandLine {
         return CommandLine::Invalid(SETUP_FLAG.to_owned());
     };
     match SetupAction::parse(action) {
-        // Installing a queue is the one action that carries data, so it is parsed separately.
-        Some(SetupAction::InstallPrinter) => parse_queue_request(arguments, false),
-        Some(SetupAction::RepairPrinter) => parse_queue_request(arguments, true),
+        // Installing, repairing, and removing a queue carry target server/printer data.
+        Some(SetupAction::InstallPrinter) => {
+            parse_queue_request(arguments, SetupAction::InstallPrinter)
+        }
+        Some(SetupAction::RepairPrinter) => {
+            parse_queue_request(arguments, SetupAction::RepairPrinter)
+        }
+        Some(SetupAction::RemovePrinter) => {
+            parse_queue_request(arguments, SetupAction::RemovePrinter)
+        }
         Some(action) => CommandLine::Setup(HelperRequest::Action(action)),
         None => CommandLine::Invalid(action.to_owned()),
     }
@@ -74,7 +83,10 @@ fn parse_setup(arguments: &mut dyn Iterator<Item = &str>) -> CommandLine {
 ///
 /// An unrecognised option is an error rather than something to ignore: a typo must not silently
 /// install a queue for the wrong server or printer.
-fn parse_queue_request(arguments: &mut dyn Iterator<Item = &str>, repair: bool) -> CommandLine {
+fn parse_queue_request(
+    arguments: &mut dyn Iterator<Item = &str>,
+    action: SetupAction,
+) -> CommandLine {
     let mut server: Option<&str> = None;
     let mut printer: Option<&str> = None;
     while let Some(option) = arguments.next() {
@@ -93,18 +105,20 @@ fn parse_queue_request(arguments: &mut dyn Iterator<Item = &str>, repair: bool) 
     }
 
     let (Some(server), Some(printer)) = (server, printer) else {
-        let action = if repair {
-            SetupAction::RepairPrinter
-        } else {
-            SetupAction::InstallPrinter
-        };
         return CommandLine::Invalid(action.as_str().to_owned());
     };
     // The helper re-validates everything it was handed: it must not install a queue for an address
     // or printer the app would have refused.
     match PrinterName::parse(printer).and_then(|printer| ClientQueueRequest::new(server, printer)) {
-        Ok(request) if repair => CommandLine::Setup(HelperRequest::RepairClientQueue(request)),
-        Ok(request) => CommandLine::Setup(HelperRequest::InstallClientQueue(request)),
+        Ok(request) => match action {
+            SetupAction::RepairPrinter => {
+                CommandLine::Setup(HelperRequest::RepairClientQueue(request))
+            }
+            SetupAction::RemovePrinter => {
+                CommandLine::Setup(HelperRequest::RemoveClientQueue(request))
+            }
+            _ => CommandLine::Setup(HelperRequest::InstallClientQueue(request)),
+        },
         Err(error) => CommandLine::Invalid(error.message().to_owned()),
     }
 }
@@ -122,6 +136,12 @@ pub fn helper_parameters(request: &HelperRequest) -> String {
         HelperRequest::RepairClientQueue(request) => format!(
             "{SETUP_FLAG} {} {SERVER_OPTION} {} {PRINTER_OPTION} {}",
             SetupAction::RepairPrinter.as_str(),
+            quote_argument(request.server_address()),
+            quote_argument(request.printer().as_str())
+        ),
+        HelperRequest::RemoveClientQueue(request) => format!(
+            "{SETUP_FLAG} {} {SERVER_OPTION} {} {PRINTER_OPTION} {}",
+            SetupAction::RemovePrinter.as_str(),
             quote_argument(request.server_address()),
             quote_argument(request.printer().as_str())
         ),
@@ -247,7 +267,7 @@ impl ElevationBroker for SystemElevation {
         }
         if matches!(
             action,
-            SetupAction::InstallPrinter | SetupAction::RepairPrinter
+            SetupAction::InstallPrinter | SetupAction::RepairPrinter | SetupAction::RemovePrinter
         ) {
             // Queue installation needs the printer it targets; it has its own operation.
             return Err(SetupFailure::new(
@@ -294,6 +314,19 @@ impl ElevationBroker for SystemElevation {
         #[cfg(not(unix))]
         start_helper(&HelperRequest::RepairClientQueue(request.clone()))
     }
+
+    fn remove_queue(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+        #[cfg(unix)]
+        {
+            crate::adapters::queue_installation::platform_installer_with_endpoint(
+                self.proxy_port,
+                self.cups_endpoint.clone(),
+            )
+            .remove(request)
+        }
+        #[cfg(not(unix))]
+        start_helper(&HelperRequest::RemoveClientQueue(request.clone()))
+    }
 }
 
 /// Performs one request from inside an elevated process of this same executable.
@@ -306,6 +339,9 @@ pub fn run_elevated(request: HelperRequest) -> Result<(), SetupFailure> {
         }
         HelperRequest::RepairClientQueue(request) => {
             crate::adapters::queue_installation::platform_installer().repair(&request)
+        }
+        HelperRequest::RemoveClientQueue(request) => {
+            crate::adapters::queue_installation::platform_installer().remove(&request)
         }
     }
 }
@@ -1309,6 +1345,9 @@ mod windows {
             }
             HelperRequest::RepairClientQueue(request) => {
                 format!("repair-printer queue={}", request.queue_name())
+            }
+            HelperRequest::RemoveClientQueue(request) => {
+                format!("remove-printer queue={}", request.queue_name())
             }
         }
     }

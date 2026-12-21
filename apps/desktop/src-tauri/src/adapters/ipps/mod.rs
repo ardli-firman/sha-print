@@ -14,6 +14,7 @@ pub use channel::{
     persist_machine_credential, persist_root_machine_credential, NetworkChannel,
     CLIENT_CREDENTIAL_FILE,
 };
+pub use endpoint::ServerJobSnapshot;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -109,6 +110,16 @@ impl IppsServer {
     /// The value a client user approves before trusting this server.
     pub fn fingerprint(&self) -> CertificateFingerprint {
         self.identity.fingerprint()
+    }
+
+    /// Safe snapshot of active and recent print jobs received by this server.
+    pub fn recent_jobs(&self) -> Vec<ServerJobSnapshot> {
+        self.jobs.snapshot()
+    }
+
+    /// Cancels a pending multi-step print job on this server by its job id.
+    pub fn cancel_job(&self, job_id: i32) -> Result<ServerJobSnapshot, AppError> {
+        self.jobs.cancel_by_id(job_id)
     }
 
     /// Binds the endpoint, reports readiness, and serves clients until cancelled.

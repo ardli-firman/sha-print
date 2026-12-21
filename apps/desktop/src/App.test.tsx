@@ -39,6 +39,8 @@ vi.mock("./api/ipc", () => ({
   onRuntimeStatus: vi.fn(),
   listLocalPrinters: vi.fn(),
   setSharedPrinters: vi.fn(),
+  listServerPrintJobs: vi.fn(),
+  cancelServerPrintJob: vi.fn(),
   getServerIdentity: vi.fn(),
   getControlMode: vi.fn(),
   shutdownDaemon: vi.fn(),
@@ -58,6 +60,7 @@ vi.mock("./api/serverConnections", () => ({
   forgetTrustedServer: vi.fn(),
   installPrinterQueue: vi.fn(),
   repairPrinterQueue: vi.fn(),
+  removePrinterQueue: vi.fn(),
   listRecognisedClientQueues: vi.fn(),
   openPrintersSettings: vi.fn(),
 }));
@@ -177,6 +180,7 @@ beforeEach(() => {
     recent_failure: null,
   });
   vi.mocked(ipc.listLocalPrinters).mockResolvedValue(printersWith());
+  vi.mocked(ipc.listServerPrintJobs).mockResolvedValue([]);
   vi.mocked(ipc.getServerIdentity).mockResolvedValue(IDENTITY);
   vi.mocked(serverConnections.listRecognisedClientQueues).mockResolvedValue([]);
   vi.mocked(serverConnections.listTrustedServers).mockResolvedValue([]);
@@ -896,26 +900,24 @@ describe("guided printer setup", () => {
     });
   });
 
-  it("opens Windows settings or explains manual steps without offering in-app delete button", async () => {
-    vi.mocked(serverConnections.listRecognisedClientQueues).mockResolvedValue([
-      {
-        queue_name: "Office Laser (ShaPrint 10.0.0.5-8631)",
-        server_address: "10.0.0.5:8631",
-        printer_name: "Office Laser",
-      },
-    ]);
+  it("opens Windows settings or explains manual steps and supports confirmed in-app queue removal", async () => {
+    const queue = {
+      queue_name: "Office Laser (ShaPrint 10.0.0.5-8631)",
+      server_address: "10.0.0.5:8631",
+      printer_name: "Office Laser",
+    };
+    vi.mocked(serverConnections.listRecognisedClientQueues).mockResolvedValue([queue]);
     vi.mocked(serverConnections.openPrintersSettings).mockResolvedValue();
+    vi.mocked(serverConnections.removePrinterQueue).mockResolvedValue({
+      ...queue,
+      uri: "ipp://127.0.0.1:48632/ipp/print/server/printer",
+    });
 
     render(<App />);
 
     expect(
       await screen.findByText("Office Laser (ShaPrint 10.0.0.5-8631)"),
     ).toBeTruthy();
-
-    // No in-app delete button
-    expect(screen.queryByRole("button", { name: /delete/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /remove/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /uninstall/i })).toBeNull();
 
     // Manage in Windows action calls desktop shell
     const manageButtons = screen.getAllByRole("button", { name: /Manage in Windows/i });
@@ -944,6 +946,72 @@ describe("guided printer setup", () => {
       name: "Copy queue name Office Laser (ShaPrint 10.0.0.5-8631)",
     });
     expect(copyBtn).toBeTruthy();
+
+    // In-app Remove requires explicit confirmation before invoking backend removal
+    const removeBtn = screen.getByRole("button", {
+      name: `Remove ${queue.queue_name}`,
+    });
+    fireEvent.click(removeBtn);
+    expect(serverConnections.removePrinterQueue).not.toHaveBeenCalled();
+
+    const confirmDialog = await screen.findByRole("dialog", { name: "Remove client queue?" });
+    vi.mocked(serverConnections.listRecognisedClientQueues).mockResolvedValueOnce([]);
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Remove queue" }));
+
+    await waitFor(() => {
+      expect(serverConnections.removePrinterQueue).toHaveBeenCalledWith(
+        queue.server_address,
+        queue.printer_name,
+      );
+    });
+    expect(await screen.findByText(`Removed ${queue.queue_name}.`)).toBeTruthy();
+  });
+
+  it("displays live server print activity and lets server admin cancel pending jobs", async () => {
+    vi.mocked(ipc.getRuntimeStatus).mockResolvedValue(runtimeWith("running", "running"));
+    vi.mocked(ipc.listServerPrintJobs).mockResolvedValue([
+      {
+        id: 12,
+        printer_name: "Epson L3210",
+        state: "pending",
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+        can_cancel: true,
+      },
+      {
+        id: 11,
+        printer_name: "HP LaserJet",
+        state: "completed",
+        created_at_ms: 1_699_999_900_000,
+        updated_at_ms: 1_699_999_950_000,
+        can_cancel: false,
+      },
+    ]);
+    vi.mocked(ipc.cancelServerPrintJob).mockResolvedValue({
+      id: 12,
+      printer_name: "Epson L3210",
+      state: "canceled",
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_010_000,
+      can_cancel: false,
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Share printers" }));
+
+    expect(await screen.findByText("Print activity")).toBeTruthy();
+    const activityList = await screen.findByRole("list", { name: "Server print jobs" });
+    expect(within(activityList).getByText("Epson L3210")).toBeTruthy();
+    expect(within(activityList).getByText("HP LaserJet")).toBeTruthy();
+    expect(screen.getByText("1 active")).toBeTruthy();
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel print job #12" });
+    fireEvent.click(cancelBtn);
+
+    await waitFor(() => {
+      expect(ipc.cancelServerPrintJob).toHaveBeenCalledWith(12);
+    });
+    expect(await screen.findByText("Cancelled")).toBeTruthy();
   });
 
   it("confirms and repairs an installed queue before refreshing its paper sizes", async () => {

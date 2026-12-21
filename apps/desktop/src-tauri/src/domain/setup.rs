@@ -34,11 +34,14 @@ pub enum SetupAction {
     /// Recreate an existing ShaPrint client queue so Windows reloads its IPP capabilities.
     /// Machine-wide spooler state, so Windows asks for administrator permission.
     RepairPrinter,
+    /// Remove an existing ShaPrint client queue from the local print spooler.
+    /// Machine-wide spooler state, so Windows asks for administrator permission.
+    RemovePrinter,
 }
 
 impl SetupAction {
     /// Every action, in a fixed order.
-    pub const ALL: [SetupAction; 7] = [
+    pub const ALL: [SetupAction; 8] = [
         SetupAction::AllowInboundSharing,
         SetupAction::SelectPrinters,
         SetupAction::StartSharing,
@@ -46,6 +49,7 @@ impl SetupAction {
         SetupAction::ShowCertificateFingerprint,
         SetupAction::InstallPrinter,
         SetupAction::RepairPrinter,
+        SetupAction::RemovePrinter,
     ];
 
     /// The stable name used by logs and by the elevated helper's command line.
@@ -58,6 +62,7 @@ impl SetupAction {
             SetupAction::ShowCertificateFingerprint => "show-certificate-fingerprint",
             SetupAction::InstallPrinter => "install-printer",
             SetupAction::RepairPrinter => "repair-printer",
+            SetupAction::RemovePrinter => "remove-printer",
         }
     }
 
@@ -79,6 +84,7 @@ impl SetupAction {
             SetupAction::AllowInboundSharing
                 | SetupAction::InstallPrinter
                 | SetupAction::RepairPrinter
+                | SetupAction::RemovePrinter
         )
     }
 }
@@ -282,6 +288,9 @@ impl SetupFailure {
                 SetupAction::RepairPrinter => {
                     format!("Could not repair the printer queue: {advice}")
                 }
+                SetupAction::RemovePrinter => {
+                    format!("Could not remove the printer queue: {advice}")
+                }
                 other => format!("Could not complete {}: {advice}", other.as_str()),
             },
         )
@@ -312,6 +321,19 @@ impl SetupFailure {
             ),
         )
     }
+
+    /// The error the user sees when this queue could not be removed.
+    pub fn for_queue_remove(&self, request: &ClientQueueRequest) -> AppError {
+        AppError::new(
+            self.kind.error_code(),
+            format!(
+                "Could not remove the printer queue \"{}\" for printer \"{}\": {}",
+                request.queue_name(),
+                request.printer(),
+                self.kind.advice()
+            ),
+        )
+    }
 }
 
 impl fmt::Display for SetupFailure {
@@ -335,7 +357,12 @@ mod tests {
 
         assert_eq!(
             elevating,
-            vec!["allow-inbound-sharing", "install-printer", "repair-printer"]
+            vec![
+                "allow-inbound-sharing",
+                "install-printer",
+                "repair-printer",
+                "remove-printer"
+            ]
         );
     }
 
@@ -355,6 +382,7 @@ mod tests {
                 "show-certificate-fingerprint",
                 "install-printer",
                 "repair-printer",
+                "remove-printer",
             ]
         );
         for action in SetupAction::ALL {

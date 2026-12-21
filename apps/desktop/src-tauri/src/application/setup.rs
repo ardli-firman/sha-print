@@ -31,6 +31,14 @@ pub trait ElevationBroker: Send + Sync + 'static {
     fn repair_queue(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
         self.install_queue(request)
     }
+
+    /// Removes an existing ShaPrint native client queue from the local print spooler.
+    fn remove_queue(&self, _request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+        Err(SetupFailure::new(
+            crate::domain::SetupFailureKind::Unsupported,
+            "removing a client printer queue is unavailable on this platform",
+        ))
+    }
 }
 
 /// What the shell did for a configuration action.
@@ -127,6 +135,22 @@ impl Setup {
                 failure.kind().id()
             );
             failure.for_queue_repair(request)
+        })
+    }
+
+    /// Removes an existing native ShaPrint client queue with administrator permission.
+    pub fn remove_queue(&self, request: &ClientQueueRequest) -> Result<(), AppError> {
+        log::info!(
+            "requesting elevation action={}",
+            SetupAction::RemovePrinter.as_str()
+        );
+        self.broker.remove_queue(request).map_err(|failure| {
+            log::warn!(
+                "queue removal failed queue={} reason={}",
+                request.queue_name(),
+                failure.kind().id()
+            );
+            failure.for_queue_remove(request)
         })
     }
 }
