@@ -107,6 +107,7 @@ pub fn generate_task_xml(exe_path: &str, argument: &str) -> String {
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
+      <Delay>PT5S</Delay>
     </LogonTrigger>
   </Triggers>
   <Principals>
@@ -124,6 +125,7 @@ pub fn generate_task_xml(exe_path: &str, argument: &str) -> String {
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
+    <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
@@ -216,21 +218,28 @@ fn extract_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
 /// `<GroupId>`), or has no `<Exec><Command>`.
 #[cfg(any(windows, test))]
 pub fn parse_registered_task_command(xml: &str) -> Option<String> {
-    // Task must have a LogonTrigger that is not explicitly disabled (omitted <Enabled> defaults to true).
+    // Task must have a LogonTrigger that is not explicitly disabled and carries a boot settle delay.
     let trigger = extract_xml_element(xml, "LogonTrigger")?;
     if extract_xml_element(trigger, "Enabled")
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
     {
         return None;
     }
+    extract_xml_element(trigger, "Delay")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
 
-    // Settings must not explicitly disable the task (omitted <Enabled> defaults to true).
-    if let Some(settings) = extract_xml_element(xml, "Settings") {
-        if extract_xml_element(settings, "Enabled")
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
-        {
-            return None;
-        }
+    // Settings must not explicitly disable the task and must enable StartWhenAvailable.
+    let settings = extract_xml_element(xml, "Settings")?;
+    if extract_xml_element(settings, "Enabled")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
+    {
+        return None;
+    }
+    if !extract_xml_element(settings, "StartWhenAvailable")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    {
+        return None;
     }
 
     // Principal must target BUILTIN\Administrators with HighestAvailable and no conflicting LogonType.
@@ -727,6 +736,8 @@ mod tests {
         );
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<Delay>PT5S</Delay>"));
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(xml.contains(&format!("<GroupId>{ADMINISTRATORS_GROUP_SID}</GroupId>")));
         // Pairing <LogonType> with <GroupId> is rejected by Windows Task Scheduler XML validation.
         assert!(!xml.contains("<LogonType>"));
@@ -763,7 +774,9 @@ mod tests {
         let exported = r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
-    <LogonTrigger />
+    <LogonTrigger>
+      <Delay>PT5S</Delay>
+    </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -773,6 +786,7 @@ mod tests {
   </Principals>
   <Settings>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -785,6 +799,63 @@ mod tests {
         assert_eq!(
             parse_registered_task_command(exported).as_deref(),
             Some(REGISTERED)
+        );
+    }
+
+    #[test]
+    fn parser_rejects_legacy_task_missing_delay_or_start_when_available_for_auto_upgrade() {
+        let without_delay = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <GroupId>S-1-5-32-544</GroupId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <StartWhenAvailable>true</StartWhenAvailable>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Program Files\ShaPrint\shaprint-desktop.exe</Command>
+      <Arguments>--background</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        assert_eq!(parse_registered_task_command(without_delay), None);
+
+        let without_start_when_available = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT5S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <GroupId>S-1-5-32-544</GroupId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Program Files\ShaPrint\shaprint-desktop.exe</Command>
+      <Arguments>--background</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        assert_eq!(
+            parse_registered_task_command(without_start_when_available),
+            None
         );
     }
 

@@ -206,6 +206,8 @@ impl RuntimeCoordinator {
         &self,
         retry_delays: &[Duration],
     ) -> Result<(), AppError> {
+        // Clear any prior shutdown signal (e.g., when recovering services after a failed update).
+        let _ = self.shutdown_signal.send_replace(false);
         let mut permanent_failure: Option<AppError> = None;
         let mut retry_pending: Vec<(ServiceId, AppError)> = Vec::new();
 
@@ -561,10 +563,14 @@ impl RuntimeCoordinator {
 /// Returns whether an autostart error may be transient during early OS boot (e.g., firewall
 /// service or network stack still initializing) and is safe to retry.
 fn is_retryable_autostart_error(error: &AppError) -> bool {
-    matches!(
-        error.code(),
-        ErrorCode::Internal | ErrorCode::Timeout | ErrorCode::QueueUnavailable
-    )
+    match error.code() {
+        ErrorCode::Internal | ErrorCode::Timeout | ErrorCode::QueueUnavailable => true,
+        ErrorCode::InvalidState => {
+            let msg = error.message().to_ascii_lowercase();
+            msg.contains("firewall") || msg.contains("spooler")
+        }
+        _ => false,
+    }
 }
 
 /// Runs one service and records how its task ended: cancellation ends in `stopped`, an error or
@@ -1129,5 +1135,83 @@ mod tests {
             .expect("retry loop exits promptly on shutdown")
             .expect("task joins");
         assert!(outcome.is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_followed_by_start_autostart_with_retries_recovers_services() {
+        let runtime = coordinator(vec![FakeService::new(
+            ServiceId::ServerSharing,
+            true,
+            Behaviour::Idle,
+        )]);
+        runtime
+            .start_autostart()
+            .await
+            .expect("initial autostart succeeds");
+        assert_eq!(
+            state(&runtime, ServiceId::ServerSharing),
+            ServiceState::Running
+        );
+
+        runtime.shutdown().await.expect("shutdown succeeds");
+        assert_eq!(
+            state(&runtime, ServiceId::ServerSharing),
+            ServiceState::Stopped
+        );
+
+        runtime
+            .start_autostart_with_retries(&[Duration::from_millis(10)])
+            .await
+            .expect("recovery autostart succeeds after shutdown");
+        assert_eq!(
+            state(&runtime, ServiceId::ServerSharing),
+            ServiceState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn autostart_retries_transient_firewall_invalid_state_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakyFirewallService(AtomicUsize);
+
+        #[async_trait]
+        impl RuntimeService for FlakyFirewallService {
+            fn id(&self) -> ServiceId {
+                ServiceId::ServerSharing
+            }
+            fn autostart(&self) -> bool {
+                true
+            }
+            async fn prepare(&self) -> Result<(), AppError> {
+                let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Err(AppError::invalid_state(
+                        "Clients cannot connect: Windows firewall access is still unavailable.",
+                    ));
+                }
+                Ok(())
+            }
+            async fn run(&self, context: ServiceContext) -> Result<(), AppError> {
+                context.reporter().ready()?;
+                context.cancelled().await;
+                Ok(())
+            }
+        }
+
+        let flaky = Arc::new(FlakyFirewallService(AtomicUsize::new(0)));
+        let runtime = RuntimeCoordinator::new(vec![Arc::clone(&flaky) as Arc<dyn RuntimeService>]);
+
+        runtime
+            .start_autostart_with_retries(&[Duration::from_millis(10)])
+            .await
+            .expect("transient firewall InvalidState error should be retried");
+
+        assert_eq!(flaky.0.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state(&runtime, ServiceId::ServerSharing),
+            ServiceState::Running
+        );
+        runtime.shutdown().await.expect("shutdown succeeds");
     }
 }

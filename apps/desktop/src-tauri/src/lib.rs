@@ -755,9 +755,17 @@ fn start_update_workers(
                 .get_webview_window("main")
                 .and_then(|window| window.is_visible().ok())
                 .is_some_and(|visible| !visible);
-            manager
-                .coordinator
-                .request_auto_restart_if_idle(hidden, application::QUIET_WINDOW);
+            let server_sharing_active =
+                runtime.as_ref().is_some_and(|rt| {
+                    rt.status()
+                        .service(ServiceId::ServerSharing)
+                        .is_some_and(|svc| svc.state().is_live())
+                }) || sharing.as_ref().is_some_and(|s| s.is_autostart_enabled());
+            manager.coordinator.request_auto_restart_if_idle(
+                hidden,
+                server_sharing_active,
+                application::QUIET_WINDOW,
+            );
             if matches!(
                 manager.coordinator.status().state,
                 UpdateState::ReadyToRestart {
@@ -810,7 +818,14 @@ async fn restore_services_after_failed_update(
         }
     }
     if let Some(runtime) = runtime {
-        if runtime.start_autostart().await.is_err() {
+        if runtime
+            .start_autostart_with_retries(&[
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+            ])
+            .await
+            .is_err()
+        {
             log::warn!("print services could not be restored after updater failure");
         }
     }

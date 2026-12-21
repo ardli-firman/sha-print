@@ -267,13 +267,19 @@ impl UpdateCoordinator {
         Ok(true)
     }
 
-    /// Queues an unattended restart only for a hidden window after the print-idle threshold.
+    /// Queues an unattended restart only for a hidden window after the print-idle threshold,
+    /// and never while Server Sharing is active (so a Print Server is not taken offline unattended).
     pub fn request_auto_restart_if_idle(
         &self,
         window_hidden: bool,
+        server_sharing_active: bool,
         quiet_window: Duration,
     ) -> bool {
-        if !window_hidden || !self.jobs.is_idle_for(quiet_window) || !self.jobs.is_restart_safe() {
+        if !window_hidden
+            || server_sharing_active
+            || !self.jobs.is_idle_for(quiet_window)
+            || !self.jobs.is_restart_safe()
+        {
             return false;
         }
         if !matches!(
@@ -475,15 +481,48 @@ mod tests {
         let coordinator = UpdateCoordinator::new("3.1.1", Arc::clone(&jobs));
         let quiet_window = Duration::from_millis(25);
 
-        assert!(!coordinator.request_auto_restart_if_idle(true, quiet_window));
+        assert!(!coordinator.request_auto_restart_if_idle(true, false, quiet_window));
         coordinator
             .check(&Source::new(Ok(Some(release()))), CheckKind::Background)
             .await
             .unwrap();
-        assert!(!coordinator.request_auto_restart_if_idle(false, quiet_window));
-        assert!(!coordinator.request_auto_restart_if_idle(true, quiet_window));
+        assert!(!coordinator.request_auto_restart_if_idle(false, false, quiet_window));
+        assert!(!coordinator.request_auto_restart_if_idle(true, false, quiet_window));
         tokio::time::sleep(quiet_window + Duration::from_millis(5)).await;
-        assert!(coordinator.request_auto_restart_if_idle(true, quiet_window));
+        assert!(coordinator.request_auto_restart_if_idle(true, false, quiet_window));
+        assert!(matches!(
+            coordinator.status().state,
+            UpdateState::ReadyToRestart {
+                restart_requested: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn hidden_window_auto_restart_is_skipped_while_server_sharing_is_active() {
+        let jobs = Arc::new(PrintJobTracker::new());
+        let coordinator = UpdateCoordinator::new("3.4.6", Arc::clone(&jobs));
+        let quiet_window = Duration::from_millis(20);
+
+        coordinator
+            .check(&Source::new(Ok(Some(release()))), CheckKind::Background)
+            .await
+            .unwrap();
+        tokio::time::sleep(quiet_window + Duration::from_millis(5)).await;
+
+        // While Server Sharing is active, unattended auto-restart must not shut down the server.
+        assert!(!coordinator.request_auto_restart_if_idle(true, true, quiet_window));
+        assert!(matches!(
+            coordinator.status().state,
+            UpdateState::ReadyToRestart {
+                restart_requested: false,
+                ..
+            }
+        ));
+
+        // Explicit user click ("Restart to Update") still queues the restart immediately.
+        coordinator.request_restart();
         assert!(matches!(
             coordinator.status().state,
             UpdateState::ReadyToRestart {
