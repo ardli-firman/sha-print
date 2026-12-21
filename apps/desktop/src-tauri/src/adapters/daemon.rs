@@ -331,10 +331,18 @@ enum ControlRequest {
         address: String,
         printer: String,
     },
+    RemoveClientQueue {
+        address: String,
+        printer: String,
+    },
     ListClientQueues,
     ListLocalPrinters,
     SetSharedPrinters {
         printers: Vec<String>,
+    },
+    ListServerPrintJobs,
+    CancelServerPrintJob {
+        job_id: i32,
     },
     Diagnostics,
 }
@@ -381,6 +389,12 @@ enum ControlResponse {
     },
     LocalPrinters {
         printers: Vec<LocalPrinterDto>,
+    },
+    ServerPrintJobs {
+        jobs: Vec<crate::ipc::dto::ServerPrintJobDto>,
+    },
+    ServerPrintJob {
+        job: crate::ipc::dto::ServerPrintJobDto,
     },
     Err {
         error: AppErrorDto,
@@ -987,6 +1001,23 @@ async fn process_stream(
                     queue: ClientQueueDto::from(&queue),
                 })
             }
+            ControlRequest::RemoveClientQueue { address, printer } => {
+                policy.authorize_mutation(peer_cred.uid(), daemon_uid)?;
+                let shell = require_shell(&shell)?;
+                let queue = shell
+                    .queue_installation()
+                    .remove(&address, &printer)
+                    .await?;
+                log::info!(
+                    "removed client queue name={} server={} printer={}",
+                    queue.name(),
+                    queue.request().server_address(),
+                    queue.request().printer()
+                );
+                Ok(ControlResponse::ClientQueue {
+                    queue: ClientQueueDto::from(&queue),
+                })
+            }
             ControlRequest::ListClientQueues => {
                 let shell = require_shell(&shell)?;
                 let queues = shell
@@ -1004,6 +1035,25 @@ async fn process_stream(
                 let dto = LocalPrintersDto::from(printers.as_slice());
                 Ok(ControlResponse::LocalPrinters {
                     printers: dto.printers,
+                })
+            }
+            ControlRequest::ListServerPrintJobs => {
+                let shell = require_shell(&shell)?;
+                let jobs = shell
+                    .endpoint()
+                    .recent_jobs()
+                    .into_iter()
+                    .map(crate::ipc::dto::ServerPrintJobDto::from)
+                    .collect();
+                Ok(ControlResponse::ServerPrintJobs { jobs })
+            }
+            ControlRequest::CancelServerPrintJob { job_id } => {
+                policy.authorize_mutation(peer_cred.uid(), daemon_uid)?;
+                let shell = require_shell(&shell)?;
+                let job = shell.endpoint().cancel_job(job_id)?;
+                log::info!("canceled server print job id={}", job.id);
+                Ok(ControlResponse::ServerPrintJob {
+                    job: crate::ipc::dto::ServerPrintJobDto::from(job),
                 })
             }
             ControlRequest::SetSharedPrinters { printers } => {
@@ -1351,10 +1401,52 @@ impl DaemonClient {
         }
     }
 
+    /// Removes an existing machine-wide Client queue.
+    pub async fn remove_client_queue(
+        &self,
+        address: &str,
+        printer: &str,
+    ) -> Result<ClientQueueDto, AppError> {
+        match self
+            .send(&ControlRequest::RemoveClientQueue {
+                address: address.to_owned(),
+                printer: printer.to_owned(),
+            })
+            .await?
+        {
+            ControlResponse::ClientQueue { queue } => Ok(queue),
+            other => Err(unexpected_response(&other)),
+        }
+    }
+
     /// Lists all recognised ShaPrint Client queues installed in the local spooler.
     pub async fn list_client_queues(&self) -> Result<Vec<InstalledClientQueueDto>, AppError> {
         match self.send(&ControlRequest::ListClientQueues).await? {
             ControlResponse::ClientQueues { queues } => Ok(queues),
+            other => Err(unexpected_response(&other)),
+        }
+    }
+
+    /// Lists active and recent print jobs handled by the Server sharing endpoint.
+    pub async fn list_server_print_jobs(
+        &self,
+    ) -> Result<Vec<crate::ipc::dto::ServerPrintJobDto>, AppError> {
+        match self.send(&ControlRequest::ListServerPrintJobs).await? {
+            ControlResponse::ServerPrintJobs { jobs } => Ok(jobs),
+            other => Err(unexpected_response(&other)),
+        }
+    }
+
+    /// Cancels a pending print job on the Server sharing endpoint.
+    pub async fn cancel_server_print_job(
+        &self,
+        job_id: i32,
+    ) -> Result<crate::ipc::dto::ServerPrintJobDto, AppError> {
+        match self
+            .send(&ControlRequest::CancelServerPrintJob { job_id })
+            .await?
+        {
+            ControlResponse::ServerPrintJob { job } => Ok(job),
             other => Err(unexpected_response(&other)),
         }
     }
@@ -1484,10 +1576,18 @@ pub enum CliCommand {
         address: String,
         printer: String,
     },
+    RemoveClientQueue {
+        address: String,
+        printer: String,
+    },
     ListClientQueues,
     ListLocalPrinters,
     SetSharedPrinters {
         printers: Vec<String>,
+    },
+    ListServerPrintJobs,
+    CancelServerPrintJob {
+        job_id: i32,
     },
     Purge {
         confirm: bool,
@@ -1835,6 +1935,10 @@ pub fn parse_cli_args<S: AsRef<str>>(arguments: &[S]) -> Result<CliOptions, AppE
             address: (*address).to_owned(),
             printer: (*printer).to_owned(),
         },
+        ["queue", "remove", address, printer] => CliCommand::RemoveClientQueue {
+            address: (*address).to_owned(),
+            printer: (*printer).to_owned(),
+        },
         ["queue", "list"] | ["queues"] => CliCommand::ListClientQueues,
         ["sharing"] | ["sharing", "printers"] | ["sharing", "list"] => {
             CliCommand::ListLocalPrinters
@@ -1842,6 +1946,13 @@ pub fn parse_cli_args<S: AsRef<str>>(arguments: &[S]) -> Result<CliOptions, AppE
         ["sharing", "clear"] => CliCommand::SetSharedPrinters {
             printers: Vec::new(),
         },
+        ["sharing", "jobs"] => CliCommand::ListServerPrintJobs,
+        ["sharing", "cancel-job", job_id] => {
+            let job_id = job_id.parse::<i32>().map_err(|_| {
+                AppError::invalid_input("job id must be a valid integer for 'sharing cancel-job'")
+            })?;
+            CliCommand::CancelServerPrintJob { job_id }
+        }
         ["sharing", "set", rest @ ..] => {
             if rest.is_empty() {
                 return Err(AppError::invalid_input(
@@ -2193,6 +2304,10 @@ pub async fn execute_cli_command(options: &CliOptions) -> Result<String, AppErro
             let queue = client.repair_client_queue(address, printer).await?;
             format_client_queue(&queue, options.json)
         }
+        CliCommand::RemoveClientQueue { address, printer } => {
+            let queue = client.remove_client_queue(address, printer).await?;
+            format_client_queue(&queue, options.json)
+        }
         CliCommand::ListClientQueues => {
             let queues = client.list_client_queues().await?;
             if options.json {
@@ -2211,6 +2326,32 @@ pub async fn execute_cli_command(options: &CliOptions) -> Result<String, AppErro
         CliCommand::ListLocalPrinters => {
             let printers = client.list_local_printers().await?;
             format_local_printers(&printers, options.json)
+        }
+        CliCommand::ListServerPrintJobs => {
+            let jobs = client.list_server_print_jobs().await?;
+            if options.json {
+                format_json_line(&jobs, "server print jobs")
+            } else {
+                let mut out = String::new();
+                for job in &jobs {
+                    out.push_str(&format!(
+                        "#{} {} [{}]\n",
+                        job.id, job.printer_name, job.state
+                    ));
+                }
+                Ok(out)
+            }
+        }
+        CliCommand::CancelServerPrintJob { job_id } => {
+            let job = client.cancel_server_print_job(*job_id).await?;
+            if options.json {
+                format_json_line(&job, "server print job")
+            } else {
+                Ok(format!(
+                    "#{} {} [{}]\n",
+                    job.id, job.printer_name, job.state
+                ))
+            }
         }
         CliCommand::SetSharedPrinters { printers } => {
             let updated = client.set_shared_printers(printers).await?;

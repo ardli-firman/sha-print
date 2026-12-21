@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, Plus, RefreshCw, ShieldAlert, Wrench } from "lucide-react";
+import { Check, Copy, ExternalLink, Plus, RefreshCw, ShieldAlert, Trash2, Wrench } from "lucide-react";
 import { Button } from "../../../components/ui/button";
 import {
   inspectServerConnection,
   openPrintersSettings,
+  removePrinterQueue,
   repairPrinterQueue,
 } from "../../../api/serverConnections";
 import type { RecognisedClientQueue } from "../../../api/types";
@@ -37,6 +38,10 @@ export function InstalledClientQueuesPanel({
   const [repairing, setRepairing] = useState(false);
   const [repairError, setRepairError] = useState<string | null>(null);
   const [repairSuccess, setRepairSuccess] = useState<string | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<RecognisedClientQueue | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [removeSuccess, setRemoveSuccess] = useState<string | null>(null);
 
   // Check known server identities for installed queues with evidence attribution
   useEffect(() => {
@@ -110,10 +115,33 @@ export function InstalledClientQueuesPanel({
     }
   }
 
+  async function handleRemove() {
+    if (!removeTarget) return;
+    setRemoving(true);
+    setRemoveError(null);
+    setRemoveSuccess(null);
+    setRepairSuccess(null);
+    try {
+      await removePrinterQueue(removeTarget.server_address, removeTarget.printer_name);
+      const removedName = removeTarget.queue_name;
+      setRemoveTarget(null);
+      setRemoveSuccess(`Removed ${removedName}.`);
+      await refresh();
+    } catch (cause) {
+      setRemoveError(
+        typeof cause === "object" && cause !== null && "message" in cause
+          ? String((cause as { message: unknown }).message)
+          : "Could not remove the client printer queue.",
+      );
+    } finally {
+      setRemoving(false);
+    }
+  }
+
   return (
-    <section className="card space-y-4" aria-labelledby="installed-queues-title">
-      <div className="flex items-center justify-between gap-2">
-        <div>
+    <section className="panel feature-panel space-y-4" aria-labelledby="installed-queues-title">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
           <h2 id="installed-queues-title" className="text-base font-semibold">
             My printers
           </h2>
@@ -121,7 +149,7 @@ export function InstalledClientQueuesPanel({
             Printers available to your Windows applications through ShaPrint.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <Button
             type="button"
             variant="default"
@@ -181,6 +209,12 @@ export function InstalledClientQueuesPanel({
         </div>
       ) : null}
 
+      {removeSuccess ? (
+        <div className="rounded-lg border border-green-600/30 bg-green-600/10 p-3 text-xs text-green-800 dark:text-green-200">
+          {removeSuccess}
+        </div>
+      ) : null}
+
       {!loading && !error && queues.length === 0 ? (
         <div className="rounded-lg border border-dashed p-8 text-center space-y-3">
           <p className="text-sm text-muted-foreground">
@@ -220,18 +254,20 @@ export function InstalledClientQueuesPanel({
               return (
                 <li
                   key={queue.queue_name}
-                  className={`rounded-lg border p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
+                  className={`rounded-lg border p-3 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3 ${
                     identityChanged ? "border-amber-500/50 bg-amber-500/5" : "bg-card"
                   }`}
                 >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <strong className="block text-sm font-medium">{queue.queue_name}</strong>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <strong className="block text-sm font-medium break-words min-w-0">
+                        {queue.queue_name}
+                      </strong>
                       <Button
                         type="button"
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                        className="h-6 px-1.5 shrink-0 text-xs text-muted-foreground hover:text-foreground"
                         onClick={() => void handleCopyQueueName(queue.queue_name)}
                         aria-label={`Copy queue name ${queue.queue_name}`}
                       >
@@ -242,9 +278,9 @@ export function InstalledClientQueuesPanel({
                         )}
                       </Button>
                     </div>
-                    <div className="text-xs text-muted-foreground">
+                    <div className="text-xs text-muted-foreground break-words">
                       Shared printer: <span className="font-semibold">{queue.printer_name}</span> on{" "}
-                      <span>{queue.server_address}</span>
+                      <span className="break-all">{queue.server_address}</span>
                     </div>
 
                     {identityChanged ? (
@@ -255,7 +291,7 @@ export function InstalledClientQueuesPanel({
                     ) : null}
                   </div>
 
-                  <div className="flex items-center gap-2 self-end sm:self-auto">
+                  <div className="flex flex-wrap items-center gap-2 xl:justify-end">
                     {onTroubleshoot ? <Button type="button" variant="outline" size="sm"
                       onClick={() => onTroubleshoot(queue)} aria-label={`Troubleshoot ${queue.queue_name}`}>
                       Troubleshoot
@@ -288,6 +324,21 @@ export function InstalledClientQueuesPanel({
                     >
                       <Wrench className="size-3 mr-1" />
                       Repair paper sizes
+                    </Button>
+
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 text-xs text-destructive hover:text-destructive hover:bg-destructive/10"
+                      onClick={() => {
+                        setRemoveError(null);
+                        setRemoveTarget(queue);
+                      }}
+                      aria-label={`Remove ${queue.queue_name}`}
+                    >
+                      <Trash2 className="size-3 mr-1" />
+                      Remove
                     </Button>
 
                     <Button
@@ -346,6 +397,54 @@ export function InstalledClientQueuesPanel({
           </Button>
           <Button type="button" disabled={repairing} onClick={() => void handleRepair()}>
             {repairing ? "Repairing…" : "Repair queue"}
+          </Button>
+        </DialogFooter>
+      </Dialog>
+
+      <Dialog
+        open={removeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !removing) {
+            setRemoveTarget(null);
+            setRemoveError(null);
+          }
+        }}
+        ariaLabelledBy="remove-queue-title"
+        ariaDescribedBy="remove-queue-description"
+      >
+        <DialogHeader>
+          <DialogTitle id="remove-queue-title">Remove client queue?</DialogTitle>
+          <DialogDescription id="remove-queue-description">
+            ShaPrint will remove {removeTarget?.queue_name} from this computer&apos;s print spooler.
+            Administrator permission may be requested. The shared printer on{" "}
+            {removeTarget?.server_address} will not be affected, and you can add it again at any
+            time.
+          </DialogDescription>
+        </DialogHeader>
+        {removeError ? (
+          <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+            {removeError}
+          </div>
+        ) : null}
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={removing}
+            onClick={() => {
+              setRemoveTarget(null);
+              setRemoveError(null);
+            }}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={removing}
+            onClick={() => void handleRemove()}
+          >
+            {removing ? "Removing…" : "Remove queue"}
           </Button>
         </DialogFooter>
       </Dialog>

@@ -159,6 +159,24 @@ export interface RecognisedClientQueue {
   printer_name: string;
 }
 
+export type ServerPrintJobState =
+  | "pending"
+  | "processing"
+  | "canceled"
+  | "aborted"
+  | "completed"
+  | "unknown";
+
+/** Safe summary of an active or recent print job handled by the Server sharing endpoint. */
+export interface ServerPrintJob {
+  id: number;
+  printer_name: string;
+  state: ServerPrintJobState;
+  created_at_ms: number;
+  updated_at_ms: number;
+  can_cancel: boolean;
+}
+
 const KNOWN_ERROR_CODES: Record<string, true> = Object.fromEntries(
   ERROR_CODES.map((code) => [code, true]),
 );

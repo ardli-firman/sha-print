@@ -167,6 +167,35 @@ impl CupsQueueInstaller {
         Ok(())
     }
 
+    fn remove_queue(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+        let endpoint = self.resolve_endpoint();
+        let destinations = query_cups_destinations(&endpoint).map_err(|error| {
+            SetupFailure::new(SetupFailureKind::SpoolerUnavailable, error.message())
+        })?;
+
+        let cups_name = request.cups_destination_name();
+        let Some(existing) = destinations.iter().find(|d| d.name == cups_name) else {
+            return Ok(());
+        };
+
+        let record = SpoolerRecord::new(&existing.name, &existing.device_uri);
+        match record.classify(&self.proxy_authority) {
+            SpoolerRecordClassification::RecognisedClientQueue(q)
+                if q.server_address() == request.server_address()
+                    && q.printer_name() == request.printer() =>
+            {
+                self.delete_destination(&endpoint, &cups_name)
+            }
+            _ => Err(SetupFailure::new(
+                SetupFailureKind::ExistingQueueConflict,
+                format!(
+                    "existing CUPS queue '{cups_name}' points to '{}' and is not owned by this ShaPrint target",
+                    existing.device_uri
+                ),
+            )),
+        }
+    }
+
     fn auto_configure_default_pagesize(&self, endpoint: &CupsServerEndpoint, cups_name: &str) {
         let pagesize = query_cups_printer_ppd(endpoint, cups_name)
             .ok()
@@ -471,6 +500,10 @@ impl QueueInstaller for CupsQueueInstaller {
 
     fn repair(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
         self.apply_queue(request, true)
+    }
+
+    fn remove(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+        self.remove_queue(request)
     }
 }
 
