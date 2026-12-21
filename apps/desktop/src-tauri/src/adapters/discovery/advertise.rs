@@ -41,6 +41,10 @@ pub const MAX_PACKET: usize = 1400;
 /// How many asking browsers a server remembers, so it can withdraw its advertisement directly.
 const MAX_REMEMBERED_QUERIERS: usize = 32;
 
+/// How often the advertiser checks for newly active IPv4 interfaces (e.g., Wi-Fi/DHCP coming up
+/// after Windows logon or waking from sleep) so multicast discovery recovers automatically.
+const INTERFACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
 /// What one server currently advertises.
 #[derive(Debug, Clone)]
 struct Advertised {
@@ -164,7 +168,7 @@ impl MdnsAdvertiser {
     ///
     /// Membership of the multicast group is best effort: a machine without multicast can still
     /// answer a query sent straight to its port, and printer sharing must not depend on discovery.
-    async fn bind(&self) -> Result<(Arc<UdpSocket>, Arc<Vec<Ipv4Addr>>), AppError> {
+    async fn bind(&self) -> Result<(Arc<UdpSocket>, Arc<RwLock<Vec<Ipv4Addr>>>), AppError> {
         let interfaces = self
             .interfaces
             .clone()
@@ -225,7 +229,7 @@ impl MdnsAdvertiser {
                 *current = Some(bound.port());
             }
             log::info!("discovery advertisement listening port={}", bound.port());
-            return Ok((Arc::new(socket), Arc::new(interfaces)));
+            return Ok((Arc::new(socket), Arc::new(RwLock::new(interfaces))));
         }
         Err(AppError::internal(
             "no discovery port could be opened; another multicast DNS responder may be holding them",
@@ -252,10 +256,12 @@ impl ServerAdvertiser for MdnsAdvertiser {
         let queriers = Arc::new(Mutex::new(Vec::new()));
 
         let (stop, stopped) = watch::channel(false);
+        let dynamic_interfaces = self.interfaces.is_none();
         let responder = tokio::spawn(
             Responder {
                 socket: Arc::clone(&socket),
                 interfaces: Arc::clone(&interfaces),
+                dynamic_interfaces,
                 multicast_sender: Arc::clone(&self.multicast_sender),
                 multicast_lock: Arc::clone(&multicast_lock),
                 advertised: Arc::clone(&advertised),
@@ -300,7 +306,7 @@ struct MdnsAdvertisement {
     /// The browsers that asked recently, so a withdrawal reaches them directly.
     queriers: Arc<Mutex<Vec<SocketAddr>>>,
     socket: Arc<UdpSocket>,
-    interfaces: Arc<Vec<Ipv4Addr>>,
+    interfaces: Arc<RwLock<Vec<Ipv4Addr>>>,
     multicast_sender: Arc<dyn MulticastInterfaceSender>,
     multicast_lock: Arc<tokio::sync::Mutex<()>>,
     ttl: Duration,
@@ -318,12 +324,17 @@ impl MdnsAdvertisement {
                 .map_err(|_| AppError::internal("the advertisement lock is poisoned"))?;
             advertised.encode(ttl)?
         };
+        let interfaces = self
+            .interfaces
+            .read()
+            .map(|list| list.clone())
+            .unwrap_or_default();
         let multicast_destination = SocketAddr::from((MDNS_GROUP, self.bound_port()));
         let multicast_result = send_multicast_on_interfaces(
             &self.socket,
             &*self.multicast_sender,
             &self.multicast_lock,
-            &self.interfaces,
+            &interfaces,
             &packet,
             &[multicast_destination],
             what,
@@ -393,7 +404,8 @@ impl Advertisement for MdnsAdvertisement {
 /// Answers browse queries while one advertisement is live.
 struct Responder {
     socket: Arc<UdpSocket>,
-    interfaces: Arc<Vec<Ipv4Addr>>,
+    interfaces: Arc<RwLock<Vec<Ipv4Addr>>>,
+    dynamic_interfaces: bool,
     multicast_sender: Arc<dyn MulticastInterfaceSender>,
     multicast_lock: Arc<tokio::sync::Mutex<()>>,
     advertised: Arc<RwLock<Advertised>>,
@@ -407,9 +419,16 @@ struct Responder {
 impl Responder {
     async fn run(self, stop: watch::Receiver<bool>) {
         let mut buffer = vec![0u8; MAX_DATAGRAM];
+        let mut refresh_tick = tokio::time::interval(INTERFACE_REFRESH_INTERVAL);
+        refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate first tick because `bind()` just enumerated interfaces.
+        refresh_tick.tick().await;
         loop {
             tokio::select! {
                 () = cancelled(stop.clone()) => return,
+                _ = refresh_tick.tick(), if self.dynamic_interfaces => {
+                    self.refresh_interfaces(system_ipv4_interfaces()).await;
+                }
                 received = self.socket.recv_from(&mut buffer) => match received {
                     Ok((length, from)) => self.answer(&buffer[..length], from).await,
                     Err(error) => {
@@ -417,6 +436,81 @@ impl Responder {
                         tokio::time::sleep(READ_BACKOFF).await;
                     }
                 },
+            }
+        }
+    }
+
+    /// Joins the multicast group on any newly active IPv4 interfaces and announces on them,
+    /// while pruning interfaces that are no longer present.
+    async fn refresh_interfaces(&self, latest: Vec<Ipv4Addr>) {
+        let new_interfaces: Vec<Ipv4Addr> = {
+            let Ok(mut current) = self.interfaces.write() else {
+                return;
+            };
+            let added: Vec<Ipv4Addr> = latest
+                .iter()
+                .copied()
+                .filter(|iface| !current.contains(iface))
+                .collect();
+            if added.is_empty() && *current == latest {
+                return;
+            }
+            *current = latest;
+            added
+        };
+
+        if new_interfaces.is_empty() {
+            return;
+        }
+
+        let mut joined_new = Vec::new();
+        for iface in &new_interfaces {
+            if let Err(error) = self
+                .multicast_sender
+                .join_group(&self.socket, self.group, *iface)
+            {
+                log::debug!("cannot join discovery group on new interface={iface} message={error}");
+            } else {
+                log::info!("discovery joined newly active interface={iface}");
+                joined_new.push(*iface);
+            }
+        }
+
+        // Remove any interface that failed to join so the next refresh tick retries it.
+        if joined_new.len() < new_interfaces.len() {
+            if let Ok(mut current) = self.interfaces.write() {
+                current
+                    .retain(|iface| !new_interfaces.contains(iface) || joined_new.contains(iface));
+            }
+        }
+
+        if joined_new.is_empty() {
+            return;
+        }
+
+        let encoded = {
+            let Ok(advertised) = self.advertised.read() else {
+                return;
+            };
+            if advertised.printers.is_empty() {
+                return;
+            }
+            advertised.encode(self.ttl)
+        };
+        if let Ok(packet) = encoded {
+            let destination = SocketAddr::from((self.group, self.bound));
+            if let Err(error) = send_multicast_on_interfaces(
+                &self.socket,
+                &*self.multicast_sender,
+                &self.multicast_lock,
+                &joined_new,
+                &packet,
+                &[destination],
+                "interface-refresh announcement",
+            )
+            .await
+            {
+                log::debug!("cannot announce on newly active interfaces message={error}");
             }
         }
     }
@@ -454,12 +548,17 @@ impl Responder {
                 log::debug!("cannot answer a discovery query from={from} message={error}");
             }
         } else {
+            let interfaces = self
+                .interfaces
+                .read()
+                .map(|list| list.clone())
+                .unwrap_or_default();
             let destination = SocketAddr::from((self.group, self.bound));
             if let Err(error) = send_multicast_on_interfaces(
                 &self.socket,
                 &*self.multicast_sender,
                 &self.multicast_lock,
-                &self.interfaces,
+                &interfaces,
                 &reply,
                 &[destination],
                 "answer",
@@ -631,5 +730,83 @@ mod tests {
         assert_eq!(usable_label("desk.top"), "desk-top");
         assert_eq!(usable_label(""), "ShaPrint server");
         assert_eq!(usable_label(&"A".repeat(100)).len(), 63);
+    }
+
+    #[tokio::test]
+    async fn responder_joins_and_announces_on_newly_active_ipv4_interfaces() {
+        #[derive(Default)]
+        struct RecordingSender {
+            joined: Mutex<Vec<Ipv4Addr>>,
+            sent: Mutex<Vec<Ipv4Addr>>,
+        }
+
+        #[async_trait]
+        impl MulticastInterfaceSender for RecordingSender {
+            fn join_group(
+                &self,
+                _socket: &UdpSocket,
+                _group: Ipv4Addr,
+                interface: Ipv4Addr,
+            ) -> std::io::Result<()> {
+                self.joined.lock().expect("lock").push(interface);
+                Ok(())
+            }
+
+            fn set_hop_limit(&self, _socket: &UdpSocket, _ttl: u32) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn send_on(
+                &self,
+                _socket: &UdpSocket,
+                interface: Ipv4Addr,
+                _packet: &[u8],
+                _destination: SocketAddr,
+            ) -> std::io::Result<()> {
+                self.sent.lock().expect("lock").push(interface);
+                Ok(())
+            }
+        }
+
+        let socket = Arc::new(
+            UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("binds loopback socket"),
+        );
+        let bound = socket.local_addr().expect("local addr").port();
+        let sender = Arc::new(RecordingSender::default());
+        let initial_iface = Ipv4Addr::new(192, 168, 1, 10);
+        let new_iface = Ipv4Addr::new(192, 168, 1, 50);
+
+        let responder = Responder {
+            socket,
+            interfaces: Arc::new(RwLock::new(vec![initial_iface])),
+            dynamic_interfaces: true,
+            multicast_sender: Arc::clone(&sender) as Arc<dyn MulticastInterfaceSender>,
+            multicast_lock: Arc::new(tokio::sync::Mutex::new(())),
+            advertised: Arc::new(RwLock::new(advertised(names(&["Office Laser"])))),
+            queriers: Arc::new(Mutex::new(Vec::new())),
+            group: Ipv4Addr::LOCALHOST,
+            bound,
+            ttl: ADVERTISED_TTL,
+        };
+
+        // New interface appears after startup (e.g., Wi-Fi DHCP after logon).
+        responder
+            .refresh_interfaces(vec![initial_iface, new_iface])
+            .await;
+        assert_eq!(*sender.joined.lock().expect("lock"), vec![new_iface]);
+        assert_eq!(*sender.sent.lock().expect("lock"), vec![new_iface]);
+
+        // Repeating the same interface set does not re-join or spam announcements.
+        responder
+            .refresh_interfaces(vec![initial_iface, new_iface])
+            .await;
+        assert_eq!(sender.joined.lock().expect("lock").len(), 1);
+        assert_eq!(sender.sent.lock().expect("lock").len(), 1);
+
+        // Removing an interface updates the tracked set cleanly.
+        responder.refresh_interfaces(vec![new_iface]).await;
+        assert_eq!(*responder.interfaces.read().expect("lock"), vec![new_iface]);
     }
 }
