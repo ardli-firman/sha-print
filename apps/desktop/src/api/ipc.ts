@@ -14,6 +14,7 @@ import type {
   LocalPrinters,
   RuntimeStatus,
   ServerIdentity,
+  ServerPrintJob,
   ServiceId,
 } from "./types";
 
@@ -39,6 +40,16 @@ export function listLocalPrinters(): Promise<LocalPrinters> {
 /** Replaces the shared printer selection; resolves with the local queues and their new state. */
 export function setSharedPrinters(printers: string[]): Promise<LocalPrinters> {
   return invoke<LocalPrinters>("set_shared_printers", { printers });
+}
+
+/** Lists active and recent print jobs received by the Server sharing endpoint. */
+export function listServerPrintJobs(): Promise<ServerPrintJob[]> {
+  return invoke<ServerPrintJob[]>("list_server_print_jobs");
+}
+
+/** Cancels a pending print job on the Server sharing endpoint. */
+export function cancelServerPrintJob(jobId: number): Promise<ServerPrintJob> {
+  return invoke<ServerPrintJob>("cancel_server_print_job", { jobId });
 }
 
 /** The certificate fingerprint clients approve, and the port they connect to. */

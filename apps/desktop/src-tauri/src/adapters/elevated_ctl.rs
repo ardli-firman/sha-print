@@ -75,7 +75,7 @@ impl ControlAction {
             Self::Stop => "stop ShaPrint print services",
             Self::NetworkChannel => "change the Network Channel",
             Self::Trust => "change Trusted Servers",
-            Self::Queue => "install or repair a Client queue",
+            Self::Queue => "install, repair, or remove a Client queue",
             Self::Sharing => "change the shared printers",
         }
     }
@@ -116,7 +116,12 @@ pub enum ElevatedMutation {
         address: String,
         printer: String,
     },
+    RemoveClientQueue {
+        address: String,
+        printer: String,
+    },
     SetSharedPrinters(Vec<String>),
+    CancelServerPrintJob(i32),
 }
 
 /// What the elevated helper printed on stdout for a successful mutation.
@@ -128,6 +133,7 @@ pub enum ElevatedOutcome {
     Review(crate::adapters::daemon::ServerTrustReviewDto),
     Queue(crate::ipc::dto::ClientQueueDto),
     LocalPrinters(Vec<crate::ipc::dto::LocalPrinterDto>),
+    ServerPrintJob(crate::ipc::dto::ServerPrintJobDto),
     /// The mutation succeeded and its output does not need to be read back.
     Acknowledged,
 }
@@ -141,10 +147,10 @@ impl ElevatedMutation {
             Self::StopService(_) | Self::StopDaemon => ControlAction::Stop,
             Self::SetNetworkChannel(_) => ControlAction::NetworkChannel,
             Self::ApproveServer { .. } | Self::ForgetServer(_) => ControlAction::Trust,
-            Self::InstallClientQueue { .. } | Self::RepairClientQueue { .. } => {
-                ControlAction::Queue
-            }
-            Self::SetSharedPrinters(_) => ControlAction::Sharing,
+            Self::InstallClientQueue { .. }
+            | Self::RepairClientQueue { .. }
+            | Self::RemoveClientQueue { .. } => ControlAction::Queue,
+            Self::SetSharedPrinters(_) | Self::CancelServerPrintJob(_) => ControlAction::Sharing,
         }
     }
 
@@ -193,6 +199,12 @@ impl ElevatedMutation {
                 address.clone(),
                 printer.clone(),
             ],
+            Self::RemoveClientQueue { address, printer } => vec![
+                "queue".to_owned(),
+                "remove".to_owned(),
+                address.clone(),
+                printer.clone(),
+            ],
             Self::SetSharedPrinters(printers) => {
                 if printers.is_empty() {
                     vec!["sharing".to_owned(), "clear".to_owned()]
@@ -202,6 +214,11 @@ impl ElevatedMutation {
                     args
                 }
             }
+            Self::CancelServerPrintJob(job_id) => vec![
+                "sharing".to_owned(),
+                "cancel-job".to_owned(),
+                job_id.to_string(),
+            ],
         };
         args.push("--json".to_owned());
         args.push("--socket".to_owned());
@@ -218,10 +235,11 @@ impl ElevatedMutation {
             Self::SetNetworkChannel(_) => ExpectedOutput::NetworkChannel,
             Self::ApproveServer { .. } => ExpectedOutput::Review,
             Self::ForgetServer(_) => ExpectedOutput::Acknowledged,
-            Self::InstallClientQueue { .. } | Self::RepairClientQueue { .. } => {
-                ExpectedOutput::Queue
-            }
+            Self::InstallClientQueue { .. }
+            | Self::RepairClientQueue { .. }
+            | Self::RemoveClientQueue { .. } => ExpectedOutput::Queue,
             Self::SetSharedPrinters(_) => ExpectedOutput::LocalPrinters,
+            Self::CancelServerPrintJob(_) => ExpectedOutput::ServerPrintJob,
         }
     }
 }
@@ -234,6 +252,7 @@ enum ExpectedOutput {
     Review,
     Queue,
     LocalPrinters,
+    ServerPrintJob,
     Acknowledged,
 }
 
@@ -535,6 +554,10 @@ fn parse_elevated_stdout(
         ExpectedOutput::LocalPrinters => Ok(ElevatedOutcome::LocalPrinters(parse(
             stdout,
             "printer list",
+        )?)),
+        ExpectedOutput::ServerPrintJob => Ok(ElevatedOutcome::ServerPrintJob(parse(
+            stdout,
+            "server print job",
         )?)),
         ExpectedOutput::Acknowledged => Ok(ElevatedOutcome::Acknowledged),
     }

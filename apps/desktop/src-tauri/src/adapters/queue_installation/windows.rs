@@ -32,6 +32,7 @@ pub const PRINTER_NAME_VARIABLE: &str = "SHAPRINT_PRINTER_NAME";
 pub const QUEUE_MODE_VARIABLE: &str = "SHAPRINT_QUEUE_MODE";
 const INSTALL_MODE: &str = "install";
 const REPAIR_MODE: &str = "repair";
+const REMOVE_MODE: &str = "remove";
 
 /// Prefix of the single stable line the script writes when it cannot create the queue.
 pub const FAILURE_MARKER: &str = "SHAPRINT-FAIL";
@@ -60,7 +61,7 @@ $url = $env:SHAPRINT_QUEUE_IPP_URL
 $printer = $env:SHAPRINT_PRINTER_NAME
 $mode = $env:SHAPRINT_QUEUE_MODE
 if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($url) -or
-    @('install', 'repair') -notcontains $mode) {
+    @('install', 'repair', 'remove') -notcontains $mode) {
     Write-Output 'SHAPRINT-FAIL invalid-request'
     exit 1
 }
@@ -102,12 +103,27 @@ function Sync-ShaPrintQueueName([string[]]$BeforeNames, $AddError) {
 }
 try {
     $existing = Get-Printer -Name $name -ErrorAction SilentlyContinue
-    if (-not $existing -and $mode -eq 'repair') {
+    if (-not $existing -and ($mode -eq 'repair' -or $mode -eq 'remove')) {
         $httpUrl = $url.Replace('ipp://', 'http://')
         $existing = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object {
             $p = "$($_.PortName)"
             ($p -eq $url -or $p -eq $httpUrl -or $p -like 'WSD-*') -and $_.Name -like "$name (Copy *)"
         }) | Select-Object -First 1
+    }
+    if ($mode -eq 'remove') {
+        if (-not $existing) {
+            exit 0
+        }
+        $existingName = "$($existing.Name)"
+        $port = "$($existing.PortName)"
+        $isShaPrintPort = ($port -eq $url -or $port -eq $url.Replace('ipp://', 'http://') -or $port -like 'WSD-*' -or $port -match '^(?i)(ipp|http)://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/ipp/print/')
+        if (-not $isShaPrintPort) {
+            Write-Output 'SHAPRINT-FAIL existing-queue-conflict'
+            [Console]::Error.WriteLine("the queue '$name' points at '$port' and is not owned by ShaPrint")
+            exit 1
+        }
+        Remove-Printer -Name $existingName -ErrorAction Stop
+        exit 0
     }
     if ($existing) {
         $existingName = "$($existing.Name)"
@@ -221,6 +237,10 @@ impl QueueInstaller for WindowsQueueInstaller {
 
     fn repair(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
         self.run(request, REPAIR_MODE)
+    }
+
+    fn remove(&self, request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+        self.run(request, REMOVE_MODE)
     }
 }
 
