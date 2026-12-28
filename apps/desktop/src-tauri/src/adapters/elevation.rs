@@ -1047,7 +1047,7 @@ try {{
   $defaults = @{{ Domain = $false; Private = $false; Public = $false }}
   foreach ($profile in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {{
     if ($profile.Enabled -eq 'True') {{
-      if ($profile.AllowInboundRules -eq 'False') {{ exit 4 }}
+      if ($profile.AllowInboundRules -eq 'False') {{ exit 5 }}
       $needed[$profile.Name] = $true
       $defaults[$profile.Name] = ($profile.DefaultInboundAction -eq 'Allow')
     }}
@@ -1150,12 +1150,33 @@ try {{
     )
 }
 
+/// Encodes a PowerShell command string as UTF-16LE Base64 for `-EncodedCommand`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn encode_powershell_command(command: &str) -> String {
+    use base64::Engine as _;
+    let utf16_bytes: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
+}
+
+/// PowerShell `-EncodedCommand` bootstrapper that reads the full script from standard input and
+/// invokes it as a single `ScriptBlock`.
+///
+/// This avoids writing executable `.ps1` files to `%TEMP%` (preventing medium-integrity TOCTOU
+/// swaps when running elevated), avoids GPO `MachinePolicy` script-file execution-policy blocks,
+/// avoids PowerShell 5.1 `-Command -` interactive parser truncation on blank lines, and keeps the
+/// command line short regardless of script size.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const POWERSHELL_STDIN_BOOTSTRAP: &str =
+    "$code = [Console]::In.ReadToEnd(); & ([ScriptBlock]::Create($code))";
+
 /// Builds the PowerShell script that removes conflicting local (`PersistentStore`) inbound Block
 /// rules targeting the ShaPrint executable or ShaPrint's exact dedicated ports.
 ///
-/// Safety boundaries:
+/// Safety boundaries (aligned with `BlocksClients` in the inspection script):
 /// - Only touches `PersistentStore` (never GPO/MDM stores).
 /// - Only touches `Direction = Inbound`, `Action = Block`, `Enabled = True`.
+/// - Only removes rules that overlap an active firewall profile, apply to any service, and do not
+///   exclusively target loopback (`127.0.0.1`/`::1`).
 /// - Never removes rules targeting other programs or broad `Program = Any` + `LocalPort = Any` rules.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn build_windows_firewall_unblock_script(rules: &[InboundRule]) -> String {
@@ -1173,13 +1194,40 @@ pub(super) fn build_windows_firewall_unblock_script(rules: &[InboundRule]) -> St
 
     format!(
         r#"$ErrorActionPreference = 'Stop'
+function RuleProfiles($rule) {{
+  return @($rule.Profile.ToString().Split(',') | ForEach-Object {{ $_.Trim() }})
+}}
+function OverlapsActiveProfile($rule) {{
+  $profiles = @(RuleProfiles $rule)
+  if ($profiles -contains 'Any') {{ return $true }}
+  foreach ($profile in $profiles) {{ if ($needed.ContainsKey($profile) -and $needed[$profile]) {{ return $true }} }}
+  return $false
+}}
 function PortMatchesExact($filter, $protocol, $port) {{
   if (($filter.Protocol.ToString() -eq $protocol -or $filter.Protocol.ToString() -eq 'Any') -and
       (@($filter.LocalPort) -contains $port) -and
       (@($filter.RemotePort) -contains 'Any')) {{ return $true }}
   return $false
 }}
+function BlocksClientsScope($rule) {{
+  if (-not (OverlapsActiveProfile $rule)) {{ return $false }}
+  $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  if ($service.Service -ne 'Any') {{ return $false }}
+  $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  if (@($address.RemoteAddress) -contains '127.0.0.1' -or @($address.RemoteAddress) -contains '::1') {{
+    if (@($address.RemoteAddress) -notcontains 'Any' -and @($address.RemoteAddress).Count -eq 1) {{ return $false }}
+  }}
+  return $true
+}}
 try {{
+  $needed = @{{ Domain = $false; Private = $false; Public = $false }}
+  foreach ($profile in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {{
+    if ($profile.Enabled -eq 'True') {{
+      $needed[$profile.Name] = $true
+    }}
+  }}
+  if (-not ($needed.Domain -or $needed.Private -or $needed.Public)) {{ exit 0 }}
+
   $targets = @(
     {targets}
   )
@@ -1200,12 +1248,13 @@ try {{
   foreach ($rule in $blockRules) {{
     $app = $appMap[$rule.InstanceID]
     if (-not $app) {{ continue }}
+    if ($app.Package -and $app.Package -ne 'Any') {{ continue }}
 
     $remove = $false
     if ($app.Program -ne 'Any' -and
         [Environment]::ExpandEnvironmentVariables($app.Program) -ieq $env:SHAPRINT_FIREWALL_EXE) {{
       $remove = $true
-    }} elseif ($app.Program -eq 'Any' -and (-not $app.Package -or $app.Package -eq 'Any')) {{
+    }} elseif ($app.Program -eq 'Any') {{
       $pf = $portMap[$rule.InstanceID]
       if ($pf) {{
         foreach ($target in $targets) {{
@@ -1217,7 +1266,7 @@ try {{
       }}
     }}
 
-    if ($remove) {{
+    if ($remove -and (BlocksClientsScope $rule)) {{
       Remove-NetFirewallRule -Name $rule.Name -PolicyStore PersistentStore -ErrorAction SilentlyContinue
     }}
   }}
@@ -1250,8 +1299,9 @@ mod windows {
 
     use super::{
         build_windows_firewall_inspection_script as build_firewall_inspection_script,
-        build_windows_firewall_unblock_script as build_firewall_unblock_script, helper_parameters,
-        inbound_rules, netsh_add_rule_args, HelperRequest,
+        build_windows_firewall_unblock_script as build_firewall_unblock_script,
+        encode_powershell_command, helper_parameters, inbound_rules, netsh_add_rule_args,
+        HelperRequest, POWERSHELL_STDIN_BOOTSTRAP,
     };
     use crate::application::InboundFirewallStatus;
     use crate::domain::{SetupAction, SetupFailure, SetupFailureKind};
@@ -1448,29 +1498,6 @@ mod windows {
         }
     }
 
-    struct TempScriptFile(std::path::PathBuf);
-
-    impl Drop for TempScriptFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    fn write_temp_powershell_script(script: &str) -> Result<TempScriptFile, SetupFailure> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("shaprint-fw-{}-{id}.ps1", std::process::id()));
-        std::fs::write(&path, script).map_err(|error| {
-            SetupFailure::new(
-                SetupFailureKind::Other,
-                format!("cannot write temporary Windows firewall script: {error}"),
-            )
-        })?;
-        Ok(TempScriptFile(path))
-    }
-
     fn run_powershell_script(
         script: &str,
         timeout_detail: &str,
@@ -1482,19 +1509,17 @@ mod windows {
                 format!("cannot locate ShaPrint: {error}"),
             )
         })?;
-        let script_file = write_temp_powershell_script(script)?;
+        let encoded_bootstrap = encode_powershell_command(POWERSHELL_STDIN_BOOTSTRAP);
         let mut child = std::process::Command::new(locate_powershell())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
+                "-EncodedCommand",
+                &encoded_bootstrap,
             ])
-            .arg(&script_file.0)
             .env("SHAPRINT_FIREWALL_EXE", executable)
             .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1504,6 +1529,10 @@ mod windows {
                     format!("cannot run Windows firewall script: {error}"),
                 )
             })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(script.as_bytes());
+        }
         let deadline = std::time::Instant::now() + firewall_timeout();
         loop {
             match child.try_wait() {
@@ -1539,6 +1568,7 @@ mod windows {
             Some(0) => Ok(InboundFirewallStatus::Allowed),
             Some(2) => Ok(InboundFirewallStatus::MissingRules),
             Some(4) => Ok(InboundFirewallStatus::BlockedByRule),
+            Some(5) => Ok(InboundFirewallStatus::BlockedByPolicy),
             _ => Err(SetupFailure::new(
                 SetupFailureKind::Other,
                 "cannot read Windows firewall rules",
@@ -1557,18 +1587,15 @@ mod windows {
     fn allow_inbound_sharing() -> Result<(), SetupFailure> {
         let rules = inbound_rules();
         let unblock_script = build_firewall_unblock_script(&rules);
-        match run_powershell_script(&unblock_script, "Windows firewall unblock step timed out") {
-            Ok(Some(0)) => {}
-            Ok(code) => {
-                log::warn!(
-                    "windows firewall unblock step exited with unexpected code={code:?}; continuing with Allow rules"
-                );
-            }
-            Err(error) => {
-                log::warn!(
-                    "windows firewall unblock step failed reason={}; continuing with Allow rules",
-                    error.kind().id()
-                );
+        match run_powershell_script(&unblock_script, "Windows firewall unblock step timed out")? {
+            Some(0) => {}
+            code => {
+                return Err(SetupFailure::new(
+                    SetupFailureKind::Other,
+                    format!(
+                        "failed to remove conflicting Windows firewall Block rules (exit code {code:?})"
+                    ),
+                ));
             }
         }
 
@@ -2021,6 +2048,28 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn windows_firewall_inspection_reports_blocked_by_policy_on_exit_5() {
+        let _lock = WIN_ENV_LOCK.lock().unwrap();
+        let dir = crate::test_support::temporary_directory("win-fw-policy-test");
+        std::fs::create_dir_all(&dir).expect("creates temp dir");
+        let fake_cmd = dir.join("fake-ps.cmd");
+        std::fs::write(&fake_cmd, "@echo off\r\nexit 5\r\n").expect("writes fake script");
+
+        std::env::set_var(windows::POWERSHELL_CMD_ENV, &fake_cmd);
+        let broker = SystemElevation::new();
+        let status = broker.inbound_sharing_status();
+        let allowed = broker.inbound_sharing_allowed();
+        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
+
+        assert_eq!(
+            status.expect("inspection succeeds"),
+            InboundFirewallStatus::BlockedByPolicy
+        );
+        assert!(!allowed.expect("inspection succeeds"));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn windows_firewall_inspection_reports_error_on_script_failure() {
         let _lock = WIN_ENV_LOCK.lock().unwrap();
         let dir = crate::test_support::temporary_directory("win-fw-error-test");
@@ -2103,10 +2152,11 @@ mod tests {
         assert!(script.contains("PackageFamilyName"));
         // Verifies ActiveStore policy inspection
         assert!(script.contains("PolicyStore ActiveStore"));
-        // Verifies conflicting block rules inspection
+        // Verifies conflicting block rules and policy inspection
         assert!(script.contains("Action Block"));
         assert!(script.contains("BlocksClients"));
         assert!(script.contains("exit 4"));
+        assert!(script.contains("exit 5"));
         // Verifies targeted port matching
         assert!(script.contains("PortMatchesExact"));
         assert!(script.contains("PortMatchesAny"));
@@ -2121,6 +2171,11 @@ mod tests {
         assert!(script.contains(
             "-PolicyStore PersistentStore -Action Block -Enabled True -Direction Inbound"
         ));
+        // Aligns scope with BlocksClients (active profile, service=Any, non-loopback)
+        assert!(script.contains("OverlapsActiveProfile"));
+        assert!(script.contains("BlocksClientsScope"));
+        assert!(script.contains("Get-NetFirewallServiceFilter"));
+        assert!(script.contains("Get-NetFirewallAddressFilter"));
         // Removes app-targeted block rules matching the ShaPrint executable
         assert!(script.contains("SHAPRINT_FIREWALL_EXE"));
         assert!(script.contains("Remove-NetFirewallRule"));
@@ -2130,6 +2185,27 @@ mod tests {
         assert!(script.contains("PortMatchesExact"));
         // Never uses PortMatchesAny (must not delete machine-wide Program=Any + LocalPort=Any blocks)
         assert!(!script.contains("PortMatchesAny"));
+    }
+
+    #[test]
+    fn powershell_encoded_command_round_trips_utf16le_base64() {
+        use base64::Engine as _;
+        let encoded = encode_powershell_command(POWERSHELL_STDIN_BOOTSTRAP);
+        assert!(
+            encoded.len() < 512,
+            "bootstrapper must remain tiny for all command-line limits"
+        );
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .expect("valid base64");
+        let (chunks, remainder) = decoded_bytes.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let utf16: Vec<u16> = chunks
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk))
+            .collect();
+        let decoded = String::from_utf16(&utf16).expect("valid utf-16le");
+        assert_eq!(decoded, POWERSHELL_STDIN_BOOTSTRAP);
     }
 
     #[test]
