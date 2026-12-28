@@ -1,6 +1,6 @@
 # Ensure inbound Client access when Server Sharing starts
 
-The port numbers below (TCP 8631 and UDP 5353/5354) are replaced by ADR 0014 (TCP 48631 and UDP 48633).
+The port numbers below (TCP 8631 and UDP 5353/5354) are replaced by ADR 0014 (TCP 48631 and UDP 48633). When elevated on Windows, the helper also removes conflicting local (`PersistentStore`) inbound Block rules targeting the ShaPrint executable or its dedicated ports on active profiles before installing the Allow rules; profile policies that disable all inbound rules (`AllowInboundRules=False`) fail immediately without prompting for elevation.
 
 ---
 status: accepted
