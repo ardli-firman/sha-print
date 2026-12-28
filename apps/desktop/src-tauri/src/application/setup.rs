@@ -5,6 +5,17 @@ use std::sync::Arc;
 
 use crate::domain::{AppError, ClientQueueRequest, SetupAction, SetupFailure};
 
+/// Effective inbound firewall readiness for Server Sharing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundFirewallStatus {
+    /// Clients can reach the IPPS and discovery ports.
+    Allowed,
+    /// Required inbound Allow rules are missing or incomplete.
+    MissingRules,
+    /// An active inbound Block rule (or profile policy) explicitly blocks ShaPrint.
+    BlockedByRule,
+}
+
 /// Runs a configuration action with administrator rights.
 ///
 /// The adapter is platform-specific: Windows raises a UAC prompt for the action, other platforms
@@ -16,6 +27,16 @@ pub trait ElevationBroker: Send + Sync + 'static {
             crate::domain::SetupFailureKind::Unsupported,
             "inbound access checks are unavailable on this platform",
         ))
+    }
+
+    /// Checks inbound firewall readiness, distinguishing missing Allow rules from explicit Block
+    /// rules when supported by the platform adapter.
+    fn inbound_sharing_status(&self) -> Result<InboundFirewallStatus, SetupFailure> {
+        if self.inbound_sharing_allowed()? {
+            Ok(InboundFirewallStatus::Allowed)
+        } else {
+            Ok(InboundFirewallStatus::MissingRules)
+        }
     }
 
     /// Performs `action` elevated. Callers check [`SetupAction::requires_elevation`] first.
@@ -77,22 +98,25 @@ impl Setup {
         let action = SetupAction::AllowInboundSharing;
         if self
             .broker
-            .inbound_sharing_allowed()
+            .inbound_sharing_status()
             .map_err(|failure| failure.for_action(action))?
+            == InboundFirewallStatus::Allowed
         {
             return Ok(());
         }
         self.request(action)?;
-        if self
+        match self
             .broker
-            .inbound_sharing_allowed()
+            .inbound_sharing_status()
             .map_err(|failure| failure.for_action(action))?
         {
-            Ok(())
-        } else {
-            Err(AppError::invalid_state(
+            InboundFirewallStatus::Allowed => Ok(()),
+            InboundFirewallStatus::BlockedByRule => Err(AppError::invalid_state(
+                "Clients cannot connect: an active Windows Firewall Block rule (or Group Policy) is still blocking ShaPrint. Remove or disable the blocking inbound rule in Windows Defender Firewall, then try starting Server Sharing again.",
+            )),
+            InboundFirewallStatus::MissingRules => Err(AppError::invalid_state(
                 "Clients cannot connect: Windows firewall access is still unavailable. Check the firewall rules, then try starting Server Sharing again.",
-            ))
+            )),
         }
     }
 
@@ -283,5 +307,71 @@ mod tests {
                 .as_str()
         ));
         assert!(error.message().contains("Print Spooler"));
+    }
+
+    #[test]
+    fn ensure_inbound_sharing_elevates_and_recovers_from_blocking_rules() {
+        struct RecoveringBlockedBroker {
+            status: Mutex<InboundFirewallStatus>,
+            elevated: Mutex<Vec<SetupAction>>,
+        }
+
+        impl ElevationBroker for RecoveringBlockedBroker {
+            fn inbound_sharing_status(&self) -> Result<InboundFirewallStatus, SetupFailure> {
+                Ok(*self.status.lock().expect("lock"))
+            }
+
+            fn elevate(&self, action: SetupAction) -> Result<(), SetupFailure> {
+                self.elevated.lock().expect("lock").push(action);
+                *self.status.lock().expect("lock") = InboundFirewallStatus::Allowed;
+                Ok(())
+            }
+
+            fn install_queue(&self, _request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+                Ok(())
+            }
+        }
+
+        let broker = Arc::new(RecoveringBlockedBroker {
+            status: Mutex::new(InboundFirewallStatus::BlockedByRule),
+            elevated: Mutex::new(Vec::new()),
+        });
+        let setup = Setup::new(Arc::clone(&broker) as Arc<dyn ElevationBroker>);
+
+        setup
+            .ensure_inbound_sharing()
+            .expect("recovers after removing block rules");
+        assert_eq!(
+            *broker.elevated.lock().expect("lock"),
+            vec![SetupAction::AllowInboundSharing]
+        );
+    }
+
+    #[test]
+    fn ensure_inbound_sharing_reports_persistent_block_rule_after_elevation() {
+        struct PersistentBlockBroker;
+
+        impl ElevationBroker for PersistentBlockBroker {
+            fn inbound_sharing_status(&self) -> Result<InboundFirewallStatus, SetupFailure> {
+                Ok(InboundFirewallStatus::BlockedByRule)
+            }
+
+            fn elevate(&self, _action: SetupAction) -> Result<(), SetupFailure> {
+                Ok(())
+            }
+
+            fn install_queue(&self, _request: &ClientQueueRequest) -> Result<(), SetupFailure> {
+                Ok(())
+            }
+        }
+
+        let setup = Setup::new(Arc::new(PersistentBlockBroker));
+        let error = setup
+            .ensure_inbound_sharing()
+            .expect_err("still blocked after elevation");
+
+        assert_eq!(error.code(), ErrorCode::InvalidState);
+        assert!(error.message().contains("Block rule"));
+        assert!(error.message().contains("Group Policy"));
     }
 }

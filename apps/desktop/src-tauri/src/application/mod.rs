@@ -42,7 +42,7 @@ pub use queue_installation::{
     TrustedPrinters, TrustedServerPrinters,
 };
 pub use runtime::{RuntimeService, ServiceContext, ServiceReporter, Shutdown};
-pub use setup::{ElevationBroker, Setup, SetupOutcome};
+pub use setup::{ElevationBroker, InboundFirewallStatus, Setup, SetupOutcome};
 pub use sharing::{LocalPrinter, Sharing};
 pub use startup::{Startup, StartupRegistration, StartupStatus};
 pub use troubleshooting::{
