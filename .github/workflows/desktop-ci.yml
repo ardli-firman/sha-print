@@ -69,6 +69,10 @@ jobs:
           for tool in /usr/sbin/cupsd /usr/sbin/lpadmin /usr/sbin/cupsfilter /usr/bin/driverless /usr/bin/lpoptions; do
             test -x "$tool" || { echo "::error::Missing $tool"; exit 1; }
           done
+          # Ubuntu's AppArmor profile for /usr/sbin/cupsd denies executing isolated test backends under /tmp.
+          if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/usr.sbin.cupsd ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.cupsd || true
+          fi
 
       - uses: mozilla-actions/sccache-action@v0.0.11
         if: inputs.benchmark_sccache
