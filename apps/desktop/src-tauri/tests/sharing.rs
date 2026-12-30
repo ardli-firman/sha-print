@@ -86,6 +86,32 @@ impl Shared {
 }
 
 #[tokio::test]
+async fn server_limits_live_connections_and_recovers_when_a_slot_closes() {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{sleep, timeout, Duration};
+    let shared = Shared::start(&["Zebra"]).await;
+    let address = ("127.0.0.1", shared.endpoint.bound_address().unwrap().port());
+    let mut connections = Vec::new();
+    for _ in 0..16 {
+        connections.push(TcpStream::connect(address).await.expect("connects"));
+    }
+    // Give the listener time to observe all accepted sockets (TLS remains incomplete).
+    sleep(Duration::from_millis(150)).await;
+    let mut excess = TcpStream::connect(address)
+        .await
+        .expect("connects to backlog");
+    let mut byte = [0];
+    let closed = timeout(Duration::from_secs(2), excess.read(&mut byte))
+        .await
+        .expect("excess closes promptly");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    drop(connections);
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(shared.printers().await, vec!["Zebra"]);
+    shared.runtime.shutdown().await.expect("stops cleanly");
+}
+
+#[tokio::test]
 async fn a_client_sees_exactly_the_shared_printers() {
     let shared = Shared::start(&["Zebra", "Canon"]).await;
 

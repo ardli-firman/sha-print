@@ -28,11 +28,24 @@ const PENDING_JOB_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const JOB_HISTORY_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const MAX_TRACKED_JOBS: usize = 256;
 const MAX_JOB_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+// Separate budgets preserve the existing per-document limit and bound aggregate allocations.
+const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PENDING_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Server-lifetime state for RFC 8011 multi-step print operations.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct JobStore {
     inner: Mutex<JobStoreState>,
+    body_budget: tokio::sync::Semaphore,
+}
+
+impl Default for JobStore {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(JobStoreState::default()),
+            body_budget: tokio::sync::Semaphore::new(MAX_REQUEST_BODY_BYTES),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -68,6 +81,15 @@ struct JobSubmission {
 }
 
 impl JobStore {
+    pub(super) fn try_reserve_body(
+        &self,
+        length: usize,
+    ) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.body_budget
+            .try_acquire_many(u32::try_from(length).ok()?)
+            .ok()
+    }
+
     fn create(
         &self,
         host: &str,
@@ -178,6 +200,7 @@ impl JobStore {
     ) -> Result<Option<JobSubmission>, Status> {
         let mut state = self.inner.lock().map_err(|_| Status::InternalError)?;
         Self::expire_locked(&mut state);
+        let pending_bytes: usize = state.jobs.values().map(|job| job.document.capacity()).sum();
         let job = state.jobs.get_mut(&id).ok_or(Status::NotFound)?;
         if !job.printer.as_str().eq_ignore_ascii_case(printer.as_str()) {
             return Err(Status::NotFound);
@@ -188,6 +211,15 @@ impl JobStore {
         if document.len() > MAX_JOB_DOCUMENT_BYTES.saturating_sub(job.document.len()) {
             return Err(Status::DocumentTooLarge);
         }
+        let required = job.document.len() + document.len();
+        let additional_capacity = required.saturating_sub(job.document.capacity());
+        if additional_capacity > MAX_PENDING_DOCUMENT_BYTES.saturating_sub(pending_bytes) {
+            return Err(Status::NotAcceptingJobs);
+        }
+        // Avoid geometric Vec growth and release the allocation on terminal states.
+        job.document
+            .try_reserve_exact(document.len())
+            .map_err(|_| Status::NotAcceptingJobs)?;
         job.document.extend_from_slice(document);
         job.entry.document_count = job.entry.document_count.saturating_add(1);
         if !last_document {
@@ -206,7 +238,7 @@ impl JobStore {
         let mut state = self.inner.lock().ok()?;
         let job = state.jobs.get_mut(&id)?;
         job.entry.state = state_value;
-        job.document.clear();
+        job.document = Vec::new();
         job._pending_lease.take();
         Some(job.entry.clone())
     }
@@ -222,7 +254,7 @@ impl JobStore {
             return Err(Status::NotPossible);
         }
         job.entry.state = 7;
-        job.document.clear();
+        job.document = Vec::new();
         job._pending_lease.take();
         Ok(job.entry.clone())
     }
@@ -238,7 +270,7 @@ impl JobStore {
             for job in state.jobs.values_mut() {
                 if matches!(job.entry.state, 3 | 5) {
                     job.entry.state = 8;
-                    job.document.clear();
+                    job.document = Vec::new();
                     job._pending_lease.take();
                 }
             }
@@ -254,6 +286,61 @@ impl JobStore {
             };
             job.created_at.elapsed() < lifetime
         });
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_body_reservations_are_bounded_and_released() {
+        let jobs = JobStore::default();
+        let leases: Vec<_> = (0..4)
+            .map(|_| jobs.try_reserve_body(MAX_JOB_DOCUMENT_BYTES).unwrap())
+            .collect();
+        assert!(jobs.try_reserve_body(1).is_none());
+        drop(leases);
+        assert!(jobs.try_reserve_body(MAX_REQUEST_BODY_BYTES).is_some());
+    }
+
+    #[test]
+    fn aggregate_pending_capacity_is_bounded_and_cancel_releases_storage() {
+        let jobs = JobStore::default();
+        let tracker = crate::application::PrintJobTracker::new();
+        let printer = PrinterName::parse("Test printer").unwrap();
+        let create = || {
+            jobs.create(
+                "localhost",
+                printer.clone(),
+                None,
+                PrintSettings::default(),
+                tracker.try_acquire_request().unwrap(),
+            )
+            .unwrap()
+            .id
+        };
+        let first = create();
+        let second = create();
+        let third = create();
+        // Reserve capacity without allocating/writing large fixture document contents.
+        {
+            let mut state = jobs.inner.lock().unwrap();
+            state.jobs.get_mut(&first).unwrap().document =
+                Vec::with_capacity(MAX_JOB_DOCUMENT_BYTES);
+            state.jobs.get_mut(&second).unwrap().document =
+                Vec::with_capacity(MAX_JOB_DOCUMENT_BYTES);
+        }
+        assert!(matches!(
+            jobs.append_document(third, &printer, &[0], false),
+            Err(Status::NotAcceptingJobs)
+        ));
+        jobs.cancel(first, &printer).unwrap();
+        assert!(jobs.append_document(third, &printer, &[0], false).is_ok());
+        assert_eq!(
+            jobs.inner.lock().unwrap().jobs[&first].document.capacity(),
+            0
+        );
     }
 }
 
