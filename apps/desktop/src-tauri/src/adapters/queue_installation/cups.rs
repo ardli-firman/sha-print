@@ -214,7 +214,7 @@ impl CupsQueueInstaller {
             .or_else(|| {
                 let mut cmd = Command::new("lpoptions");
                 let host_arg = endpoint.lpadmin_host_arg();
-                if !host_arg.starts_with('/') {
+                if host_arg != "/run/cups/cups.sock" {
                     cmd.arg("-h").arg(&host_arg);
                 }
                 cmd.arg("-p").arg(cups_name).arg("-l");
@@ -240,7 +240,7 @@ impl CupsQueueInstaller {
     fn lpadmin_command(&self, endpoint: &CupsServerEndpoint) -> Command {
         let mut cmd = Command::new(locate_lpadmin());
         let host_arg = endpoint.lpadmin_host_arg();
-        if !host_arg.starts_with('/') {
+        if host_arg != "/run/cups/cups.sock" {
             cmd.arg("-h").arg(&host_arg);
         }
         cmd
