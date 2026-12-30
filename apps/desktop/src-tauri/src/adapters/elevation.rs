@@ -938,6 +938,78 @@ pub mod linux {
 
 /// Builds the PowerShell script to verify effective Windows firewall policy.
 #[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_FIREWALL_PS_HELPERS: &str = r#"$ErrorActionPreference = 'Stop'
+function RuleProfiles($rule) {
+  return @($rule.Profile.ToString().Split(',') | ForEach-Object { $_.Trim() })
+}
+function OverlapsActiveProfile($rule) {
+  $profiles = @(RuleProfiles $rule)
+  if ($profiles -contains 'Any') { return $true }
+  foreach ($profile in $profiles) { if ($needed.ContainsKey($profile) -and $needed[$profile]) { return $true } }
+  return $false
+}
+function Unrestricted($rule) {
+  if ($rule.PackageFamilyName -and $rule.PackageFamilyName -ne 'Any') { return $false }
+  $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  $application = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  $interface = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  $type = Get-NetFirewallInterfaceTypeFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  $security = Get-NetFirewallSecurityFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  return ((@($address.LocalAddress) -contains 'Any') -and (@($address.RemoteAddress) -contains 'Any') -and
+          $application.Program -eq 'Any' -and (-not $application.Package -or $application.Package -eq 'Any') -and
+          $service.Service -eq 'Any' -and (@($interface.InterfaceAlias) -contains 'Any') -and
+          $type.InterfaceType -eq 'Any' -and $security.Authentication -eq 'NotRequired')
+}
+function BlocksClients($rule) {
+  if (-not (OverlapsActiveProfile $rule)) { return $false }
+  $application = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  if ($application.Program -ne 'Any' -and
+      [Environment]::ExpandEnvironmentVariables($application.Program) -ine $env:SHAPRINT_FIREWALL_EXE) { return $false }
+  if ($application.Package -and $application.Package -ne 'Any') { return $false }
+  $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  if ($service.Service -ne 'Any') { return $false }
+  $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+  if (@($address.RemoteAddress) -contains '127.0.0.1' -or @($address.RemoteAddress) -contains '::1') {
+    if (@($address.RemoteAddress) -notcontains 'Any' -and @($address.RemoteAddress).Count -eq 1) { return $false }
+  }
+  return $true
+}
+function PortIncludes($filter, $protocol, $port) {
+  if ($filter.Protocol.ToString() -ne $protocol -and $filter.Protocol.ToString() -ne 'Any') { return $false }
+  foreach ($value in @($filter.LocalPort)) {
+    if ($value -eq 'Any' -or $value -eq $port) { return $true }
+    if ($value -match '^(\d+)-(\d+)$' -and [int]$port -ge [int]$Matches[1] -and [int]$port -le [int]$Matches[2]) { return $true }
+  }
+  return $false
+}
+function PortMatchesExact($filter, $protocol, $port) {
+  return ((@($filter.LocalPort) -notcontains 'Any') -and (PortIncludes $filter $protocol $port) -and (@($filter.RemotePort) -contains 'Any'))
+}
+function PortMatchesAny($filter, $protocol) {
+  return (($filter.Protocol.ToString() -eq $protocol -or $filter.Protocol.ToString() -eq 'Any') -and
+      (@($filter.LocalPort) -contains 'Any') -and (@($filter.RemotePort) -contains 'Any'))
+}
+function IsCovered($covered) {
+  return ((-not $needed.Domain -or $covered.Domain) -and
+          (-not $needed.Private -or $covered.Private) -and
+          (-not $needed.Public -or $covered.Public))
+}
+function UpdateCoverage($covered, $rule) {
+  $profiles = @(RuleProfiles $rule)
+  if ($profiles -contains 'Any') {
+    $covered.Domain = $true
+    $covered.Private = $true
+    $covered.Public = $true
+  } else {
+    foreach ($p in $profiles) {
+      if ($covered.ContainsKey($p)) { $covered[$p] = $true }
+    }
+  }
+}
+"#;
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn build_windows_firewall_inspection_script(rules: &[InboundRule]) -> String {
     let named_list = rules
         .iter()
@@ -959,76 +1031,7 @@ pub(super) fn build_windows_firewall_inspection_script(rules: &[InboundRule]) ->
         .join(",\n    ");
 
     format!(
-        r#"$ErrorActionPreference = 'Stop'
-function RuleProfiles($rule) {{
-  return @($rule.Profile.ToString().Split(',') | ForEach-Object {{ $_.Trim() }})
-}}
-function OverlapsActiveProfile($rule) {{
-  $profiles = @(RuleProfiles $rule)
-  if ($profiles -contains 'Any') {{ return $true }}
-  foreach ($profile in $profiles) {{ if ($needed.ContainsKey($profile) -and $needed[$profile]) {{ return $true }} }}
-  return $false
-}}
-function Unrestricted($rule) {{
-  if ($rule.PackageFamilyName -and $rule.PackageFamilyName -ne 'Any') {{ return $false }}
-  $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  $application = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  $interface = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  $type = Get-NetFirewallInterfaceTypeFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  $security = Get-NetFirewallSecurityFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  return ((@($address.LocalAddress) -contains 'Any') -and (@($address.RemoteAddress) -contains 'Any') -and
-          $application.Program -eq 'Any' -and (-not $application.Package -or $application.Package -eq 'Any') -and
-          $service.Service -eq 'Any' -and (@($interface.InterfaceAlias) -contains 'Any') -and
-          $type.InterfaceType -eq 'Any' -and $security.Authentication -eq 'NotRequired')
-}}
-function BlocksClients($rule) {{
-  if (-not (OverlapsActiveProfile $rule)) {{ return $false }}
-  $application = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  if ($application.Program -ne 'Any' -and
-      [Environment]::ExpandEnvironmentVariables($application.Program) -ine $env:SHAPRINT_FIREWALL_EXE) {{ return $false }}
-  if ($application.Package -and $application.Package -ne 'Any') {{ return $false }}
-  $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  if ($service.Service -ne 'Any') {{ return $false }}
-  $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  if (@($address.RemoteAddress) -contains '127.0.0.1' -or @($address.RemoteAddress) -contains '::1') {{
-    if (@($address.RemoteAddress) -notcontains 'Any' -and @($address.RemoteAddress).Count -eq 1) {{ return $false }}
-  }}
-  return $true
-}}
-function PortIncludes($filter, $protocol, $port) {{
-  if ($filter.Protocol.ToString() -ne $protocol -and $filter.Protocol.ToString() -ne 'Any') {{ return $false }}
-  foreach ($value in @($filter.LocalPort)) {{
-    if ($value -eq 'Any' -or $value -eq $port) {{ return $true }}
-    if ($value -match '^(\d+)-(\d+)$' -and [int]$port -ge [int]$Matches[1] -and [int]$port -le [int]$Matches[2]) {{ return $true }}
-  }}
-  return $false
-}}
-function PortMatchesExact($filter, $protocol, $port) {{
-  return ((@($filter.LocalPort) -notcontains 'Any') -and (PortIncludes $filter $protocol $port) -and (@($filter.RemotePort) -contains 'Any'))
-}}
-function PortMatchesAny($filter, $protocol) {{
-  return (($filter.Protocol.ToString() -eq $protocol -or $filter.Protocol.ToString() -eq 'Any') -and
-      (@($filter.LocalPort) -contains 'Any') -and (@($filter.RemotePort) -contains 'Any'))
-}}
-function IsCovered($covered) {{
-  return ((-not $needed.Domain -or $covered.Domain) -and
-          (-not $needed.Private -or $covered.Private) -and
-          (-not $needed.Public -or $covered.Public))
-}}
-function UpdateCoverage($covered, $rule) {{
-  $profiles = @(RuleProfiles $rule)
-  if ($profiles -contains 'Any') {{
-    $covered.Domain = $true
-    $covered.Private = $true
-    $covered.Public = $true
-  }} else {{
-    foreach ($p in $profiles) {{
-      if ($covered.ContainsKey($p)) {{ $covered[$p] = $true }}
-    }}
-  }}
-}}
-try {{
+        r#"{WINDOWS_FIREWALL_PS_HELPERS}try {{
   Import-Module (Join-Path $PSHOME 'Modules\NetSecurity\NetSecurity.psd1') -ErrorAction Stop
   $needed = @{{ Domain = $false; Private = $false; Public = $false }}
   $defaults = @{{ Domain = $false; Private = $false; Public = $false }}
@@ -1145,8 +1148,9 @@ pub(super) fn encode_powershell_command(command: &str) -> String {
 pub(super) const POWERSHELL_STDIN_BOOTSTRAP: &str =
     "$code = [Console]::In.ReadToEnd(); & ([ScriptBlock]::Create($code))";
 
-/// Adds only missing ShaPrint Allow rules. Existing rules, including Block rules, are never
-/// removed or changed; administrators retain ownership of the effective firewall policy.
+/// Evaluates each port individually against effective firewall policy and adds managed Allow rules
+/// only for uncovered ports. Existing rules, including Block rules and disabled managed rules, are
+/// never removed or changed; administrators retain ownership of the effective firewall policy.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn build_windows_firewall_allow_script(rules: &[InboundRule]) -> String {
     let targets = rules.iter().map(|rule| format!(
@@ -1154,17 +1158,66 @@ pub(super) fn build_windows_firewall_allow_script(rules: &[InboundRule]) -> Stri
         rule.protocol, rule.port, rule.name.replace('\'', "''"), rule.protocol, rule.port
     )).collect::<Vec<_>>().join(",\n    ");
     format!(
-        r#"$ErrorActionPreference = 'Stop'
-try {{
+        r#"{WINDOWS_FIREWALL_PS_HELPERS}try {{
   Import-Module (Join-Path $PSHOME 'Modules\NetSecurity\NetSecurity.psd1') -ErrorAction Stop
+  $needed = @{{ Domain = $false; Private = $false; Public = $false }}
+  $defaults = @{{ Domain = $false; Private = $false; Public = $false }}
+  foreach ($profile in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {{
+    if ($profile.Enabled -eq 'True') {{
+      if ($profile.AllowInboundRules -eq 'False') {{ exit 5 }}
+      $needed[$profile.Name] = $true
+      $defaults[$profile.Name] = ($profile.DefaultInboundAction -eq 'Allow')
+    }}
+  }}
+  if (-not ($needed.Domain -or $needed.Private -or $needed.Public)) {{ exit 0 }}
+
   $targets = @(
     {targets}
   )
-  $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
+
+  $activeRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop | Where-Object {{ $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }})
+  $blockRules = @($activeRules | Where-Object {{ $_.Action -eq 'Block' }})
+  $blockRuleMap = @{{}}
+  foreach ($b in $blockRules) {{ $blockRuleMap[$b.InstanceID] = $b }}
+  $blockFilters = @()
+  if ($blockRules.Count -gt 0) {{ $blockFilters = @($blockRules | Get-NetFirewallPortFilter -ErrorAction Stop) }}
+
   foreach ($target in $targets) {{
-    if (@($existing | Where-Object {{ $_.Name -eq $target.Name }}).Count -gt 0) {{ continue }}
+    foreach ($bf in $blockFilters) {{
+      if (PortIncludes $bf $target.Protocol $target.Port) {{
+        $bRule = $blockRuleMap[$bf.InstanceID]
+        if ($bRule -and (BlocksClients $bRule)) {{ exit 4 }}
+      }}
+    }}
+  }}
+
+  $allowRules = @($activeRules | Where-Object {{ $_.Action -eq 'Allow' }})
+  $allowRuleMap = @{{}}
+  foreach ($a in $allowRules) {{ $allowRuleMap[$a.InstanceID] = $a }}
+  $allowFilters = @()
+  if ($allowRules.Count -gt 0) {{ $allowFilters = @($allowRules | Get-NetFirewallPortFilter -ErrorAction Stop) }}
+
+  $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
+  $existingConflict = $false
+  foreach ($target in $targets) {{
+    $covered = @{{ Domain = $defaults.Domain; Private = $defaults.Private; Public = $defaults.Public }}
+    foreach ($af in $allowFilters) {{
+      if ((PortMatchesExact $af $target.Protocol $target.Port) -or (PortMatchesAny $af $target.Protocol)) {{
+        $aRule = $allowRuleMap[$af.InstanceID]
+        if ($aRule -and (Unrestricted $aRule)) {{
+          UpdateCoverage $covered $aRule
+          if (IsCovered $covered) {{ break }}
+        }}
+      }}
+    }}
+    if (IsCovered $covered) {{ continue }}
+    if (@($existing | Where-Object {{ $_.Name -eq $target.Name }}).Count -gt 0) {{
+      $existingConflict = $true
+      continue
+    }}
     New-NetFirewallRule -PolicyStore PersistentStore -Name $target.Name -DisplayName $target.DisplayName -Direction Inbound -Action Allow -Enabled True -Protocol $target.Protocol -LocalPort $target.Port -Profile Any -RemoteAddress Any -ErrorAction Stop | Out-Null
   }}
+  if ($existingConflict) {{ exit 6 }}
   exit 0
 }} catch {{
   exit 3
@@ -1527,6 +1580,14 @@ mod windows {
             std::time::Duration::from_secs(60),
         )? {
             Some(0) => Ok(()),
+            Some(4) | Some(5) => Err(SetupFailure::new(
+                SetupFailureKind::Other,
+                "Windows firewall policy blocks Server Sharing; contact your administrator",
+            )),
+            Some(6) => Err(SetupFailure::new(
+                SetupFailureKind::Other,
+                "an existing ShaPrint Windows firewall rule is disabled or restricted; review or re-enable it in Windows Defender Firewall",
+            )),
             _ => Err(SetupFailure::new(
                 SetupFailureKind::Other,
                 "cannot add Windows firewall Allow rules",
@@ -1959,7 +2020,20 @@ function Get-NetFirewallAddressFilter { param($AssociatedNetFirewallRule, $Error
     fn firewall_allow_setup_preserves_existing_rules_and_adds_only_missing_rule() {
         let fixture = r#"
 function Import-Module { param($Name, $ErrorAction) }
-function Get-NetFirewallRule { param($PolicyStore, $ErrorAction) @([pscustomobject]@{Name='ShaPrint.Managed.Inbound.TCP.48631';Action='Allow'},[pscustomobject]@{Name='Administrator block';Action='Block'}) }
+function Get-NetFirewallProfile { param($PolicyStore, $ErrorAction) [pscustomobject]@{Name='Private'; Enabled='True'; AllowInboundRules='True'; DefaultInboundAction='Block'} }
+function Get-NetFirewallRule { param($PolicyStore, $ErrorAction)
+  if ($PolicyStore -eq 'ActiveStore') {
+    return @([pscustomobject]@{InstanceID='custom-ipps'; Name='Admin.Custom.IPPS'; Profile='Any'; Direction='Inbound'; Action='Allow'; Enabled='True'})
+  }
+  return @([pscustomobject]@{Name='Admin.Custom.IPPS'; Action='Allow'},[pscustomobject]@{Name='Administrator block'; Action='Block'})
+}
+function Get-NetFirewallPortFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$Rule) process { [pscustomobject]@{InstanceID=$Rule.InstanceID; Protocol='TCP'; LocalPort='48631'; RemotePort='Any'} } }
+function Get-NetFirewallAddressFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{LocalAddress='Any'; RemoteAddress='Any'} }
+function Get-NetFirewallApplicationFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{Program='Any'; Package='Any'} }
+function Get-NetFirewallServiceFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{Service='Any'} }
+function Get-NetFirewallInterfaceFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{InterfaceAlias='Any'} }
+function Get-NetFirewallInterfaceTypeFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{InterfaceType='Any'} }
+function Get-NetFirewallSecurityFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{Authentication='NotRequired'} }
 $script:added = @()
 function New-NetFirewallRule { param($PolicyStore,$Name,$DisplayName,$Direction,$Action,$Enabled,$Protocol,$LocalPort,$Profile,$RemoteAddress,$ErrorAction)
   if ($Action -ne 'Allow' -or $Direction -ne 'Inbound') { throw 'unexpected rule' }
@@ -1976,6 +2050,33 @@ function Set-NetFirewallRule { throw 'must never change a rule' }
         )
         .unwrap();
         assert_eq!(result, Some(0));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn firewall_allow_setup_reports_disabled_managed_rule_without_modifying_it() {
+        let fixture = r#"
+function Import-Module { param($Name, $ErrorAction) }
+function Get-NetFirewallProfile { param($PolicyStore, $ErrorAction) [pscustomobject]@{Name='Private'; Enabled='True'; AllowInboundRules='True'; DefaultInboundAction='Block'} }
+function Get-NetFirewallRule { param($PolicyStore, $ErrorAction)
+  if ($PolicyStore -eq 'ActiveStore') {
+    return @([pscustomobject]@{InstanceID='disabled-ipps'; Name='ShaPrint.Managed.Inbound.TCP.48631'; Profile='Any'; Direction='Inbound'; Action='Allow'; Enabled='False'})
+  }
+  return @([pscustomobject]@{Name='ShaPrint.Managed.Inbound.TCP.48631'; Action='Allow'; Enabled='False'})
+}
+function Get-NetFirewallPortFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$Rule) process { } }
+function New-NetFirewallRule { param($PolicyStore,$Name,$DisplayName,$Direction,$Action,$Enabled,$Protocol,$LocalPort,$Profile,$RemoteAddress,$ErrorAction) }
+function Remove-NetFirewallRule { throw 'must never remove a rule' }
+function Set-NetFirewallRule { throw 'must never change a rule' }
+"#;
+        let script = build_windows_firewall_allow_script(&inbound_rules());
+        let result = windows::run_powershell_script(
+            &format!("{fixture}\n{script}"),
+            "mock setup timed out",
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(result, Some(6));
     }
 
     #[test]
