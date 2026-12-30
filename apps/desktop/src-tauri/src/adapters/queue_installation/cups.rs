@@ -632,7 +632,7 @@ mod tests {
 
             Self {
                 dir,
-                endpoint: CupsServerEndpoint::parse(&sock.to_string_lossy()),
+                endpoint: CupsServerEndpoint::parse(&format!("127.0.0.1:{port}")),
                 child,
             }
         }
