@@ -174,12 +174,11 @@ jobs:
       - name: Tag verified source and publish prerelease
         shell: bash
         run: |
-          bash scripts/nightly/tag-source.sh
-          git push origin "$NIGHTLY_TAG"
-          gh release create "$NIGHTLY_TAG" --verify-tag --draft --prerelease \
-            --title "ShaPrint $NIGHTLY_TAG (Nightly)" --notes-file release-notes.md \
-            installer/*-setup.exe installer/*-setup.exe.sig installer/latest.json
-          gh release edit "$NIGHTLY_TAG" --draft=false --prerelease
+          bun run scripts/nightly/index.ts publish-release \
+            --tag "$NIGHTLY_TAG" \
+            --source-sha "$TARGET_SHA" \
+            --notes-file release-notes.md \
+            --assets-dir installer
 
       - name: Update Nightly Feed Holder
         shell: bash
