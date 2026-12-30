@@ -61,6 +61,9 @@ jobs:
 
       - name: Install Tauri and isolated CUPS test dependencies
         if: runner.os == 'Linux'
+        timeout-minutes: 5
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev \
@@ -71,7 +74,7 @@ jobs:
           done
           # Ubuntu's AppArmor profile for /usr/sbin/cupsd denies executing isolated test backends under /tmp.
           if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/usr.sbin.cupsd ]; then
-            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.cupsd || true
+            timeout 15 sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.cupsd < /dev/null || true
           fi
 
       - uses: mozilla-actions/sccache-action@v0.0.11
