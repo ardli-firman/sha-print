@@ -1232,6 +1232,45 @@ mod tests {
         .expect("valid request");
         let shaprint_dest = req.cups_destination_name();
 
+        // Minimal PPD accepting PWG Raster directly so CUPS 2.4.7+ does not treat the
+        // `file:/dev/null` raw queue as a driverless/remote device URI during `cupsCreateJob`.
+        let usb_ppd = cupsd.dir.join("usb_laserjet.ppd");
+        std::fs::write(
+            &usb_ppd,
+            concat!(
+                "*PPD-Adobe: \"4.3\"\n",
+                "*FormatVersion: \"4.3\"\n",
+                "*FileVersion: \"1.0\"\n",
+                "*LanguageVersion: English\n",
+                "*LanguageEncoding: ISOLatin1\n",
+                "*PCFileName: \"USBLASER.PPD\"\n",
+                "*Manufacturer: \"ShaPrint\"\n",
+                "*Product: \"(USB LaserJet)\"\n",
+                "*ModelName: \"USB LaserJet\"\n",
+                "*ShortNickName: \"USB LaserJet\"\n",
+                "*NickName: \"USB LaserJet\"\n",
+                "*PSVersion: \"(3010.000) 0\"\n",
+                "*LanguageLevel: \"3\"\n",
+                "*ColorDevice: False\n",
+                "*DefaultColorSpace: Gray\n",
+                "*cupsFilter2: \"image/pwg-raster image/pwg-raster 0 -\"\n",
+                "*OpenUI *PageSize/Media Size: PickOne\n",
+                "*DefaultPageSize: A4\n",
+                "*PageSize A4/A4: \"<</PageSize[595 842]>>setpagedevice\"\n",
+                "*CloseUI: *PageSize\n",
+                "*OpenUI *PageRegion/Media Size: PickOne\n",
+                "*DefaultPageRegion: A4\n",
+                "*PageRegion A4/A4: \"<</PageSize[595 842]>>setpagedevice\"\n",
+                "*CloseUI: *PageRegion\n",
+                "*DefaultImageableArea: A4\n",
+                "*ImageableArea A4/A4: \"0 0 595 842\"\n",
+                "*DefaultPaperDimension: A4\n",
+                "*PaperDimension A4/A4: \"595 842\"\n",
+            ),
+        )
+        .expect("writes test PPD");
+        let usb_ppd_str = usb_ppd.to_string_lossy().into_owned();
+
         for args in [
             vec![
                 "-h",
@@ -1252,6 +1291,8 @@ mod tests {
                 "-E",
                 "-v",
                 "file:/dev/null",
+                "-P",
+                &usb_ppd_str,
                 "-D",
                 "USB LaserJet",
             ],
