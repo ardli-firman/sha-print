@@ -1174,7 +1174,7 @@ mod tests {
                 std::fs::write(
                     &cupsd_conf,
                     format!(
-                        "LogLevel info\nListen 127.0.0.1:{port}\nListen {}\nBrowsing Off\nDefaultAuthType None\n<Location />\n  Order allow,deny\n  Allow all\n</Location>\n<Location /admin>\n  Order allow,deny\n  Allow all\n</Location>\n<Location /admin/conf>\n  Order allow,deny\n  Allow all\n</Location>\n<Policy default>\n  <Limit All>\n    Order allow,deny\n    Allow all\n  </Limit>\n</Policy>\n",
+                        "LogLevel debug\nListen 127.0.0.1:{port}\nListen {}\nBrowsing Off\nDefaultAuthType None\n<Location />\n  Order allow,deny\n  Allow all\n</Location>\n<Location /admin>\n  Order allow,deny\n  Allow all\n</Location>\n<Location /admin/conf>\n  Order allow,deny\n  Allow all\n</Location>\n<Policy default>\n  <Limit All>\n    Order allow,deny\n    Allow all\n  </Limit>\n</Policy>\n",
                         sock.display()
                     ),
                 )
@@ -1332,7 +1332,13 @@ mod tests {
         let job_id = submitter
             .submit(&PrinterName::parse("USB_LaserJet").expect("valid"), job)
             .await
-            .expect("submits PWG Raster job to CUPS");
+            .unwrap_or_else(|err| {
+                let error_log = std::fs::read_to_string(cupsd.dir.join("logs/error_log"))
+                    .unwrap_or_else(|e| format!("<unreadable error_log: {e}>"));
+                panic!(
+                    "submits PWG Raster job to CUPS: {err:?}\n--- cupsd error_log ---\n{error_log}"
+                );
+            });
         assert!(job_id >= 1);
 
         // Submitting a truncated PWG Raster payload returns InvalidInput.
