@@ -666,7 +666,7 @@ impl IsolatedCupsd {
         Self {
             dir,
             endpoint: shaprint_desktop::adapters::printers::cups::CupsServerEndpoint::parse(
-                &format!("127.0.0.1:{port}"),
+                &sock.to_string_lossy(),
             ),
             child,
         }
