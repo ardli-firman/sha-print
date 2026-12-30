@@ -101,13 +101,37 @@ function Sync-ShaPrintQueueName([string[]]$BeforeNames, $AddError) {
         throw "Windows did not create the queue '$name'"
     }
 }
+function Test-ShaPrintOwnedQueue($Queue, [string]$ExpectedName, [string]$ExpectedUrl) {
+    $qName = "$($Queue.Name)"
+    $qPort = "$($Queue.PortName)"
+    $httpUrl = $ExpectedUrl.Replace('ipp://', 'http://')
+    if ($qPort -eq $ExpectedUrl -or $qPort -eq $httpUrl) {
+        return $true
+    }
+    try {
+        $expectedUri = [System.Uri]$ExpectedUrl
+        $expectedPath = $expectedUri.AbsolutePath
+        $portUri = [System.Uri]$qPort
+        $isLoopbackHost = @('127.0.0.1', 'localhost', '::1') -contains $portUri.Host.ToLowerInvariant()
+        $isShaPrintPort = @($expectedUri.Port, 48632, 8632) -contains $portUri.Port
+        if (@('ipp', 'http') -contains $portUri.Scheme.ToLowerInvariant() -and
+            $isLoopbackHost -and $isShaPrintPort -and
+            $portUri.AbsolutePath.Equals($expectedPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    } catch { }
+    $isDerivedName = ($ExpectedName -match '^.+ \(ShaPrint [^)]+\)$') -and
+        ($qName -eq $ExpectedName -or $qName -like "$ExpectedName (Copy *)")
+    if ($qPort -match '^WSD-[0-9a-fA-F-]{36}$' -and $isDerivedName -and "$($Queue.DriverName)" -eq 'Microsoft IPP Class Driver') {
+        return $true
+    }
+    return $false
+}
 try {
     $existing = Get-Printer -Name $name -ErrorAction SilentlyContinue
     if (-not $existing -and ($mode -eq 'repair' -or $mode -eq 'remove')) {
-        $httpUrl = $url.Replace('ipp://', 'http://')
         $existing = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object {
-            $p = "$($_.PortName)"
-            ($p -eq $url -or $p -eq $httpUrl -or $p -like 'WSD-*') -and $_.Name -like "$name (Copy *)"
+            $_.Name -like "$name (Copy *)" -and (Test-ShaPrintOwnedQueue $_ $name $url)
         }) | Select-Object -First 1
     }
     if ($mode -eq 'remove') {
@@ -116,10 +140,14 @@ try {
         }
         $existingName = "$($existing.Name)"
         $port = "$($existing.PortName)"
-        $isShaPrintPort = ($port -eq $url -or $port -eq $url.Replace('ipp://', 'http://') -or $port -like 'WSD-*' -or $port -match '^(?i)(ipp|http)://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/ipp/print/')
-        if (-not $isShaPrintPort) {
+        if (-not (Test-ShaPrintOwnedQueue $existing $name $url)) {
             Write-Output 'SHAPRINT-FAIL existing-queue-conflict'
             [Console]::Error.WriteLine("the queue '$name' points at '$port' and is not owned by ShaPrint")
+            exit 1
+        }
+        if (@(Get-PrintJob -PrinterName $existingName -ErrorAction Stop).Count -gt 0) {
+            Write-Output 'SHAPRINT-FAIL queue-busy'
+            [Console]::Error.WriteLine("the queue '$name' still has pending jobs")
             exit 1
         }
         Remove-Printer -Name $existingName -ErrorAction Stop
@@ -386,6 +414,76 @@ mod tests {
         assert!(SCRIPT.contains("SHAPRINT-FAIL queue-not-found"));
         assert!(SCRIPT.contains("Remove-Printer -Name"));
         assert!(SCRIPT.contains("Add-Printer -Name $name -IppURL $url -ErrorAction Stop"));
+    }
+
+    #[test]
+    fn remove_verifies_shaprint_ownership_and_rejects_busy_queues() {
+        let remove_branch = SCRIPT
+            .find("if ($mode -eq 'remove')")
+            .expect("contains remove branch");
+        let repair_branch = SCRIPT[remove_branch..]
+            .find("if ($existing)")
+            .map(|offset| remove_branch + offset)
+            .expect("remove branch ends before general existing handling");
+        let remove_body = &SCRIPT[remove_branch..repair_branch];
+        assert!(remove_body.contains("Test-ShaPrintOwnedQueue $existing $name $url"));
+        assert!(remove_body.contains("Get-PrintJob -PrinterName $existingName -ErrorAction Stop"));
+        assert!(remove_body.contains("SHAPRINT-FAIL queue-busy"));
+        assert!(remove_body.contains("SHAPRINT-FAIL existing-queue-conflict"));
+        let busy_idx = remove_body.find("SHAPRINT-FAIL queue-busy").unwrap();
+        let remove_idx = remove_body
+            .find("Remove-Printer -Name $existingName")
+            .unwrap();
+        assert!(busy_idx < remove_idx);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ownership_check_rejects_unrelated_wsd_and_foreign_loopback_ports() {
+        let fn_start = SCRIPT
+            .find("function Test-ShaPrintOwnedQueue")
+            .expect("helper function exists");
+        let fn_end = SCRIPT[fn_start..]
+            .find("\ntry {")
+            .map(|offset| fn_start + offset)
+            .expect("helper ends before try block");
+        let helper = &SCRIPT[fn_start..fn_end];
+        let check_script = format!(
+            r#"{helper}
+$name = 'Office Printer (ShaPrint 10.0.0.5-48631)'
+$url  = 'ipp://127.0.0.1:48632/ipp/print/10.0.0.5%3A48631/Office%20Printer'
+
+# 1. Exact IPP/HTTP proxy URLs are owned.
+if (-not (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = $name; PortName = $url; DriverName = 'Microsoft IPP Class Driver' }}) $name $url)) {{ exit 10 }}
+if (-not (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = $name; PortName = $url.Replace('ipp://','http://'); DriverName = 'Microsoft IPP Class Driver' }}) $name $url)) {{ exit 11 }}
+
+# 2. Legacy proxy port 8632 with exact path is owned.
+if (-not (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = $name; PortName = 'ipp://localhost:8632/ipp/print/10.0.0.5%3A48631/Office%20Printer'; DriverName = 'Microsoft IPP Class Driver' }}) $name $url)) {{ exit 12 }}
+
+# 3. Foreign loopback port (e.g. 631) or different printer path is rejected.
+if (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = $name; PortName = 'ipp://127.0.0.1:631/ipp/print/10.0.0.5%3A48631/Office%20Printer'; DriverName = 'Microsoft IPP Class Driver' }}) $name $url) {{ exit 13 }}
+if (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = $name; PortName = 'ipp://127.0.0.1:48632/ipp/print/10.0.0.9%3A48631/Other%20Printer'; DriverName = 'Microsoft IPP Class Driver' }}) $name $url) {{ exit 14 }}
+
+# 4. Unrelated WSD network printer (vendor driver or non-GUID WSD port) is rejected.
+if (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = $name; PortName = 'WSD-3b5a3ba4-1211-4937-8b8b-ad7bf63e5a22'; DriverName = 'HP Universal Printing PCL 6' }}) $name $url) {{ exit 15 }}
+if (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = 'HP LaserJet'; PortName = 'WSD-3b5a3ba4-1211-4937-8b8b-ad7bf63e5a22'; DriverName = 'Microsoft IPP Class Driver' }}) 'HP LaserJet' $url) {{ exit 16 }}
+
+# 5. Derived ShaPrint WSD-<GUID> queue with Microsoft IPP Class Driver is owned.
+if (-not (Test-ShaPrintOwnedQueue ([pscustomobject]@{{ Name = $name; PortName = 'WSD-3b5a3ba4-1211-4937-8b8b-ad7bf63e5a22'; DriverName = 'Microsoft IPP Class Driver' }}) $name $url)) {{ exit 17 }}
+exit 0
+"#
+        );
+        let output = Command::new(PROGRAM)
+            .args(ARGUMENTS)
+            .arg(check_script)
+            .output()
+            .expect("runs powershell");
+        assert!(
+            output.status.success(),
+            "ownership check failed with code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

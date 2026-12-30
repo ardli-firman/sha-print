@@ -191,6 +191,7 @@ impl QueueInstallation {
         let printer = PrinterName::parse(printer)?;
         let request = ClientQueueRequest::new(&parsed_address.normalized, printer)?;
         let uri = self.installer.queue_uri(&request)?;
+        self.recheck_remove_prerequisites(&request).await?;
         self.remove_elevated(&request).await?;
         log::info!(
             "removed native client queue={} server={}",
@@ -198,6 +199,49 @@ impl QueueInstallation {
             request.server_address()
         );
         Ok(ClientQueue::new(request, uri))
+    }
+
+    async fn recheck_remove_prerequisites(
+        &self,
+        request: &ClientQueueRequest,
+    ) -> Result<(), AppError> {
+        if let Some(catalog) = &self.catalog {
+            let target = RecognisedClientQueue::new(
+                request.queue_name().clone(),
+                request.server_address().to_owned(),
+                request.printer().clone(),
+            );
+            match catalog.inspect_client_queue(&target).await {
+                Ok(LocalQueueInspection::Matching {
+                    pending_jobs: Some(0),
+                })
+                | Ok(LocalQueueInspection::Missing) => Ok(()),
+                Ok(LocalQueueInspection::Matching {
+                    pending_jobs: Some(n),
+                }) => Err(AppError::invalid_state(format!(
+                    "print jobs are pending in the Client queue ({n} jobs). Wait for them to finish before removing."
+                ))),
+                Ok(LocalQueueInspection::Matching { pending_jobs: None }) => {
+                    match catalog.pending_client_jobs(&target).await {
+                        Ok(0) => Ok(()),
+                        Ok(n) => Err(AppError::invalid_state(format!(
+                            "print jobs are pending in the Client queue ({n} jobs). Wait for them to finish before removing."
+                        ))),
+                        Err(e) => Err(AppError::invalid_state(format!(
+                            "pending print jobs could not be read: {e}. Removal remains blocked until the queue is known to be empty."
+                        ))),
+                    }
+                }
+                Ok(LocalQueueInspection::Mismatched) => Err(AppError::invalid_state(
+                    "the Client queue destination does not match the selected server and printer.",
+                )),
+                Err(e) => Err(AppError::invalid_state(format!(
+                    "the Client queue state could not be inspected: {e}. Removal remains blocked until the queue is known to be empty."
+                ))),
+            }
+        } else {
+            Ok(())
+        }
     }
 
     async fn recheck_repair_prerequisites(
@@ -1022,5 +1066,61 @@ mod tests {
         );
         assert_eq!(broker.removed().len(), 1);
         assert_eq!(broker.removed()[0].printer().as_str(), "Office Printer");
+    }
+
+    #[tokio::test]
+    async fn remove_is_blocked_before_elevation_when_queue_has_pending_jobs() {
+        let broker = Arc::new(RecordingBroker::default());
+        let servers = FakeServers::failing("server is offline");
+        let installer = FakeInstaller::new();
+        let catalog = Arc::new(FakeCatalog {
+            inspection: Ok(LocalQueueInspection::Matching {
+                pending_jobs: Some(2),
+            }),
+            pending: Ok(2),
+        });
+        let installation = installation(
+            Arc::clone(&broker),
+            Arc::clone(&servers),
+            Arc::clone(&installer),
+            false,
+        )
+        .with_catalog(catalog);
+
+        let error = installation
+            .remove("10.0.0.5:48631", "Office Printer")
+            .await
+            .expect_err("remove must be blocked while jobs are pending");
+
+        assert_eq!(error.code(), ErrorCode::InvalidState);
+        assert!(error.message().contains("2 jobs"));
+        assert!(broker.removed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_is_blocked_before_elevation_when_queue_is_mismatched() {
+        let broker = Arc::new(RecordingBroker::default());
+        let servers = FakeServers::failing("server is offline");
+        let installer = FakeInstaller::new();
+        let catalog = Arc::new(FakeCatalog {
+            inspection: Ok(LocalQueueInspection::Mismatched),
+            pending: Ok(0),
+        });
+        let installation = installation(
+            Arc::clone(&broker),
+            Arc::clone(&servers),
+            Arc::clone(&installer),
+            false,
+        )
+        .with_catalog(catalog);
+
+        let error = installation
+            .remove("10.0.0.5:48631", "Office Printer")
+            .await
+            .expect_err("remove must refuse mismatched queue");
+
+        assert_eq!(error.code(), ErrorCode::InvalidState);
+        assert!(error.message().contains("does not match"));
+        assert!(broker.removed().is_empty());
     }
 }
