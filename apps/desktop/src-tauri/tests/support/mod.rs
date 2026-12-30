@@ -699,7 +699,7 @@ impl IsolatedCupsd {
 
         if !options.is_empty() {
             let mut lpopt_cmd = Command::new("lpoptions");
-            if !host_arg.starts_with('/') {
+            if host_arg != "/run/cups/cups.sock" {
                 lpopt_cmd.arg("-h").arg(&host_arg);
             }
             lpopt_cmd.arg("-p").arg(name);

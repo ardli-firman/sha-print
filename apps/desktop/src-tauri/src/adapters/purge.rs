@@ -244,7 +244,7 @@ fn purge_cups_client_queues(
 
         let mut cmd = Command::new(&lpadmin_bin);
         let host_arg = endpoint.lpadmin_host_arg();
-        if !host_arg.starts_with('/') && !host_arg.is_empty() {
+        if host_arg != "/run/cups/cups.sock" && !host_arg.is_empty() {
             cmd.arg("-h").arg(&host_arg);
         }
         cmd.arg("-x").arg(&dest.name);
