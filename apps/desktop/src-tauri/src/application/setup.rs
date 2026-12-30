@@ -109,7 +109,10 @@ impl Setup {
                     "Clients cannot connect: Windows Firewall policy on an active network profile blocks all inbound rules (AllowInboundRules is disabled, often managed by Group Policy). Enable inbound rules in Windows Defender Firewall or contact your administrator, then try starting Server Sharing again.",
                 ));
             }
-            InboundFirewallStatus::MissingRules | InboundFirewallStatus::BlockedByRule => {}
+            InboundFirewallStatus::BlockedByRule => return Err(AppError::invalid_state(
+                "Clients cannot connect: an active Windows Firewall Block rule (or Group Policy) is blocking ShaPrint. Contact your administrator to review the blocking rule, then try starting Server Sharing again.",
+            )),
+            InboundFirewallStatus::MissingRules => {}
         }
         self.request(action)?;
         match self
@@ -122,7 +125,7 @@ impl Setup {
                 "Clients cannot connect: Windows Firewall policy on an active network profile blocks all inbound rules (AllowInboundRules is disabled, often managed by Group Policy). Enable inbound rules in Windows Defender Firewall or contact your administrator, then try starting Server Sharing again.",
             )),
             InboundFirewallStatus::BlockedByRule => Err(AppError::invalid_state(
-                "Clients cannot connect: an active Windows Firewall Block rule (or Group Policy) is still blocking ShaPrint. Remove or disable the blocking inbound rule in Windows Defender Firewall, then try starting Server Sharing again.",
+                "Clients cannot connect: an active Windows Firewall Block rule (or Group Policy) is still blocking ShaPrint. Contact your administrator to review the blocking rule, then try starting Server Sharing again.",
             )),
             InboundFirewallStatus::MissingRules => Err(AppError::invalid_state(
                 "Clients cannot connect: Windows firewall access is still unavailable. Check the firewall rules, then try starting Server Sharing again.",
@@ -320,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_inbound_sharing_elevates_and_recovers_from_blocking_rules() {
+    fn ensure_inbound_sharing_does_not_elevate_to_remove_blocking_rules() {
         struct RecoveringBlockedBroker {
             status: Mutex<InboundFirewallStatus>,
             elevated: Mutex<Vec<SetupAction>>,
@@ -348,25 +351,24 @@ mod tests {
         });
         let setup = Setup::new(Arc::clone(&broker) as Arc<dyn ElevationBroker>);
 
-        setup
+        let error = setup
             .ensure_inbound_sharing()
-            .expect("recovers after removing block rules");
-        assert_eq!(
-            *broker.elevated.lock().expect("lock"),
-            vec![SetupAction::AllowInboundSharing]
-        );
+            .expect_err("preserves administrator Block rules");
+        assert!(error.message().contains("Block rule"));
+        assert!(broker.elevated.lock().expect("lock").is_empty());
     }
 
     #[test]
-    fn ensure_inbound_sharing_reports_persistent_block_rule_after_elevation() {
-        struct PersistentBlockBroker;
+    fn ensure_inbound_sharing_reports_block_rule_that_appears_after_elevation() {
+        struct PersistentBlockBroker(Mutex<InboundFirewallStatus>);
 
         impl ElevationBroker for PersistentBlockBroker {
             fn inbound_sharing_status(&self) -> Result<InboundFirewallStatus, SetupFailure> {
-                Ok(InboundFirewallStatus::BlockedByRule)
+                Ok(*self.0.lock().unwrap())
             }
 
             fn elevate(&self, _action: SetupAction) -> Result<(), SetupFailure> {
+                *self.0.lock().unwrap() = InboundFirewallStatus::BlockedByRule;
                 Ok(())
             }
 
@@ -375,7 +377,9 @@ mod tests {
             }
         }
 
-        let setup = Setup::new(Arc::new(PersistentBlockBroker));
+        let setup = Setup::new(Arc::new(PersistentBlockBroker(Mutex::new(
+            InboundFirewallStatus::MissingRules,
+        ))));
         let error = setup
             .ensure_inbound_sharing()
             .expect_err("still blocked after elevation");

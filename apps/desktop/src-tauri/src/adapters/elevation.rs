@@ -390,23 +390,6 @@ pub(super) fn inbound_rules() -> Vec<InboundRule> {
     rules
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn netsh_add_rule_args(rule: &InboundRule) -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-        "add".to_owned(),
-        "rule".to_owned(),
-        format!("name={}", rule.name),
-        "dir=in".to_owned(),
-        "action=allow".to_owned(),
-        format!("protocol={}", rule.protocol),
-        format!("localport={}", rule.port),
-        "profile=any".to_owned(),
-        "remoteip=any".to_owned(),
-    ]
-}
-
 #[cfg(windows)]
 fn start_helper(request: &HelperRequest) -> Result<(), SetupFailure> {
     windows::start_helper(request)
@@ -1013,17 +996,20 @@ function BlocksClients($rule) {{
   }}
   return $true
 }}
-function PortMatchesExact($filter, $protocol, $port) {{
-  if (($filter.Protocol.ToString() -eq $protocol -or $filter.Protocol.ToString() -eq 'Any') -and
-      (@($filter.LocalPort) -contains $port) -and
-      (@($filter.RemotePort) -contains 'Any')) {{ return $true }}
+function PortIncludes($filter, $protocol, $port) {{
+  if ($filter.Protocol.ToString() -ne $protocol -and $filter.Protocol.ToString() -ne 'Any') {{ return $false }}
+  foreach ($value in @($filter.LocalPort)) {{
+    if ($value -eq 'Any' -or $value -eq $port) {{ return $true }}
+    if ($value -match '^(\d+)-(\d+)$' -and [int]$port -ge [int]$Matches[1] -and [int]$port -le [int]$Matches[2]) {{ return $true }}
+  }}
   return $false
 }}
+function PortMatchesExact($filter, $protocol, $port) {{
+  return ((@($filter.LocalPort) -notcontains 'Any') -and (PortIncludes $filter $protocol $port) -and (@($filter.RemotePort) -contains 'Any'))
+}}
 function PortMatchesAny($filter, $protocol) {{
-  if (($filter.Protocol.ToString() -eq $protocol -or $filter.Protocol.ToString() -eq 'Any') -and
-      (@($filter.LocalPort) -contains 'Any') -and
-      (@($filter.RemotePort) -contains 'Any')) {{ return $true }}
-  return $false
+  return (($filter.Protocol.ToString() -eq $protocol -or $filter.Protocol.ToString() -eq 'Any') -and
+      (@($filter.LocalPort) -contains 'Any') -and (@($filter.RemotePort) -contains 'Any'))
 }}
 function IsCovered($covered) {{
   return ((-not $needed.Domain -or $covered.Domain) -and
@@ -1043,6 +1029,7 @@ function UpdateCoverage($covered, $rule) {{
   }}
 }}
 try {{
+  Import-Module (Join-Path $PSHOME 'Modules\NetSecurity\NetSecurity.psd1') -ErrorAction Stop
   $needed = @{{ Domain = $false; Private = $false; Public = $false }}
   $defaults = @{{ Domain = $false; Private = $false; Public = $false }}
   foreach ($profile in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {{
@@ -1054,10 +1041,11 @@ try {{
   }}
   if (-not ($needed.Domain -or $needed.Private -or $needed.Public)) {{ exit 0 }}
 
-  $blockRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Action Block -Enabled True -Direction Inbound -ErrorAction SilentlyContinue)
+  $blockRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop | Where-Object {{ $_.Action -eq 'Block' -and $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }})
   $blockRuleMap = @{{}}
   foreach ($b in $blockRules) {{ $blockRuleMap[$b.InstanceID] = $b }}
-  $blockFilters = @($blockRules | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue)
+  $blockFilters = @()
+  if ($blockRules.Count -gt 0) {{ $blockFilters = @($blockRules | Get-NetFirewallPortFilter -ErrorAction Stop) }}
 
   $namedRules = @(Get-NetFirewallRule -DisplayName @({named_list}) -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
     Where-Object {{ $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' -and $_.Direction -eq 'Inbound' }})
@@ -1068,23 +1056,23 @@ try {{
   $fallbackLoaded = $false
   $fallbackRuleMap = $null
   $fallbackFilters = $null
-  $fallbackAppMap = $null
 
   $checkPorts = @(
     {targets}
   )
 
+  # An explicit Block on either port takes precedence over a missing Allow on the other.
   foreach ($target in $checkPorts) {{
-    $proto = $target.Protocol
-    $port = $target.Port
-
     foreach ($bf in $blockFilters) {{
-      if ((PortMatchesExact $bf $proto $port) -or (PortMatchesAny $bf $proto)) {{
+      if (PortIncludes $bf $target.Protocol $target.Port) {{
         $bRule = $blockRuleMap[$bf.InstanceID]
         if ($bRule -and (BlocksClients $bRule)) {{ exit 4 }}
       }}
     }}
-
+  }}
+  foreach ($target in $checkPorts) {{
+    $proto = $target.Protocol
+    $port = $target.Port
     $covered = @{{ Domain = $defaults.Domain; Private = $defaults.Private; Public = $defaults.Public }}
 
     foreach ($nf in $namedFilters) {{
@@ -1118,24 +1106,12 @@ try {{
 
     if (IsCovered $covered) {{ continue }}
 
-    if ($fallbackAppMap -eq $null) {{
-      $anyFilterRules = @($fallbackFilters | Where-Object {{ PortMatchesAny $_ $proto }} | ForEach-Object {{ $fallbackRuleMap[$_.InstanceID] }} | Where-Object {{ $_ -ne $null }})
-      $fallbackAppMap = @{{}}
-      if ($anyFilterRules.Count -gt 0) {{
-        $apps = @($anyFilterRules | Get-NetFirewallApplicationFilter -ErrorAction Stop)
-        foreach ($app in $apps) {{ $fallbackAppMap[$app.InstanceID] = $app }}
-      }}
-    }}
-
     foreach ($af in $fallbackFilters) {{
       if (PortMatchesAny $af $proto) {{
-        $app = $fallbackAppMap[$af.InstanceID]
-        if ($app -and ($app.Program -eq 'Any' -or ([Environment]::ExpandEnvironmentVariables($app.Program) -ieq $env:SHAPRINT_FIREWALL_EXE))) {{
-          $aRule = $fallbackRuleMap[$af.InstanceID]
-          if ($aRule -and (Unrestricted $aRule)) {{
-            UpdateCoverage $covered $aRule
-            if (IsCovered $covered) {{ break }}
-          }}
+        $aRule = $fallbackRuleMap[$af.InstanceID]
+        if ($aRule -and (Unrestricted $aRule)) {{
+          UpdateCoverage $covered $aRule
+          if (IsCovered $covered) {{ break }}
         }}
       }}
     }}
@@ -1169,112 +1145,25 @@ pub(super) fn encode_powershell_command(command: &str) -> String {
 pub(super) const POWERSHELL_STDIN_BOOTSTRAP: &str =
     "$code = [Console]::In.ReadToEnd(); & ([ScriptBlock]::Create($code))";
 
-/// Builds the PowerShell script that removes conflicting local (`PersistentStore`) inbound Block
-/// rules targeting the ShaPrint executable or ShaPrint's exact dedicated ports.
-///
-/// Safety boundaries (aligned with `BlocksClients` in the inspection script):
-/// - Only touches `PersistentStore` (never GPO/MDM stores).
-/// - Only touches `Direction = Inbound`, `Action = Block`, `Enabled = True`.
-/// - Only removes rules that overlap an active firewall profile, apply to any service, and do not
-///   exclusively target loopback (`127.0.0.1`/`::1`).
-/// - Never removes rules targeting other programs or broad `Program = Any` + `LocalPort = Any` rules.
+/// Adds only missing ShaPrint Allow rules. Existing rules, including Block rules, are never
+/// removed or changed; administrators retain ownership of the effective firewall policy.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn build_windows_firewall_unblock_script(rules: &[InboundRule]) -> String {
-    let targets = rules
-        .iter()
-        .map(|r| {
-            format!(
-                "@{{ Protocol = '{proto}'; Port = '{port}' }}",
-                proto = r.protocol,
-                port = r.port
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ");
-
+pub(super) fn build_windows_firewall_allow_script(rules: &[InboundRule]) -> String {
+    let targets = rules.iter().map(|rule| format!(
+        "@{{ Name = 'ShaPrint.Managed.Inbound.{}.{}'; DisplayName = '{}'; Protocol = '{}'; Port = '{}' }}",
+        rule.protocol, rule.port, rule.name.replace('\'', "''"), rule.protocol, rule.port
+    )).collect::<Vec<_>>().join(",\n    ");
     format!(
         r#"$ErrorActionPreference = 'Stop'
-function RuleProfiles($rule) {{
-  return @($rule.Profile.ToString().Split(',') | ForEach-Object {{ $_.Trim() }})
-}}
-function OverlapsActiveProfile($rule) {{
-  $profiles = @(RuleProfiles $rule)
-  if ($profiles -contains 'Any') {{ return $true }}
-  foreach ($profile in $profiles) {{ if ($needed.ContainsKey($profile) -and $needed[$profile]) {{ return $true }} }}
-  return $false
-}}
-function PortMatchesExact($filter, $protocol, $port) {{
-  if (($filter.Protocol.ToString() -eq $protocol -or $filter.Protocol.ToString() -eq 'Any') -and
-      (@($filter.LocalPort) -contains $port) -and
-      (@($filter.RemotePort) -contains 'Any')) {{ return $true }}
-  return $false
-}}
-function BlocksClientsScope($rule) {{
-  if (-not (OverlapsActiveProfile $rule)) {{ return $false }}
-  $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  if ($service.Service -ne 'Any') {{ return $false }}
-  $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-  if (@($address.RemoteAddress) -contains '127.0.0.1' -or @($address.RemoteAddress) -contains '::1') {{
-    if (@($address.RemoteAddress) -notcontains 'Any' -and @($address.RemoteAddress).Count -eq 1) {{ return $false }}
-  }}
-  return $true
-}}
 try {{
-  $needed = @{{ Domain = $false; Private = $false; Public = $false }}
-  foreach ($profile in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {{
-    if ($profile.Enabled -eq 'True') {{
-      $needed[$profile.Name] = $true
-    }}
-  }}
-  if (-not ($needed.Domain -or $needed.Private -or $needed.Public)) {{ exit 0 }}
-
+  Import-Module (Join-Path $PSHOME 'Modules\NetSecurity\NetSecurity.psd1') -ErrorAction Stop
   $targets = @(
     {targets}
   )
-
-  $blockRules = @(Get-NetFirewallRule -PolicyStore PersistentStore -Action Block -Enabled True -Direction Inbound -ErrorAction SilentlyContinue)
-  if ($blockRules.Count -eq 0) {{ exit 0 }}
-
-  $appMap = @{{}}
-  foreach ($app in @($blockRules | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue)) {{
-    $appMap[$app.InstanceID] = $app
-  }}
-
-  $portMap = @{{}}
-  foreach ($pf in @($blockRules | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue)) {{
-    $portMap[$pf.InstanceID] = $pf
-  }}
-
-  foreach ($rule in $blockRules) {{
-    $app = $appMap[$rule.InstanceID]
-    if (-not $app) {{ continue }}
-    if ($app.Package -and $app.Package -ne 'Any') {{ continue }}
-    $pf = $portMap[$rule.InstanceID]
-    if (-not $pf) {{ continue }}
-
-    $remove = $false
-    if ($app.Program -ne 'Any' -and
-        [Environment]::ExpandEnvironmentVariables($app.Program) -ieq $env:SHAPRINT_FIREWALL_EXE) {{
-      foreach ($target in $targets) {{
-        $protoMatches = ($pf.Protocol.ToString() -eq $target.Protocol -or $pf.Protocol.ToString() -eq 'Any')
-        $anyLocalPort = ($protoMatches -and (@($pf.LocalPort) -contains 'Any') -and (@($pf.RemotePort) -contains 'Any'))
-        if ((PortMatchesExact $pf $target.Protocol $target.Port) -or $anyLocalPort) {{
-          $remove = $true
-          break
-        }}
-      }}
-    }} elseif ($app.Program -eq 'Any') {{
-      foreach ($target in $targets) {{
-        if (PortMatchesExact $pf $target.Protocol $target.Port) {{
-          $remove = $true
-          break
-        }}
-      }}
-    }}
-
-    if ($remove -and (BlocksClientsScope $rule)) {{
-      Remove-NetFirewallRule -Name $rule.Name -PolicyStore PersistentStore -ErrorAction SilentlyContinue
-    }}
+  $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
+  foreach ($target in $targets) {{
+    if (@($existing | Where-Object {{ $_.Name -eq $target.Name }}).Count -gt 0) {{ continue }}
+    New-NetFirewallRule -PolicyStore PersistentStore -Name $target.Name -DisplayName $target.DisplayName -Direction Inbound -Action Allow -Enabled True -Protocol $target.Protocol -LocalPort $target.Port -Profile Any -RemoteAddress Any -ErrorAction Stop | Out-Null
   }}
   exit 0
 }} catch {{
@@ -1304,10 +1193,10 @@ mod windows {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     use super::{
+        build_windows_firewall_allow_script as build_firewall_allow_script,
         build_windows_firewall_inspection_script as build_firewall_inspection_script,
-        build_windows_firewall_unblock_script as build_firewall_unblock_script,
-        encode_powershell_command, helper_parameters, inbound_rules, netsh_add_rule_args,
-        HelperRequest, POWERSHELL_STDIN_BOOTSTRAP,
+        encode_powershell_command, helper_parameters, inbound_rules, HelperRequest,
+        POWERSHELL_STDIN_BOOTSTRAP,
     };
     use crate::application::InboundFirewallStatus;
     use crate::domain::{SetupAction, SetupFailure, SetupFailureKind};
@@ -1315,29 +1204,24 @@ mod windows {
     /// Windows error raised when the user declines the UAC prompt.
     const ERROR_CANCELLED: u32 = 1223;
 
-    /// Environment variable used in tests to redirect PowerShell commands to a mock runner.
-    pub const POWERSHELL_CMD_ENV: &str = "SHAPRINT_POWERSHELL_CMD";
-
-    /// Environment variable used in tests to override the Windows firewall inspection timeout.
-    pub const FIREWALL_TIMEOUT_MS_ENV: &str = "SHAPRINT_FIREWALL_TIMEOUT_MS";
-
-    fn locate_powershell() -> std::path::PathBuf {
-        if let Ok(custom) = std::env::var(POWERSHELL_CMD_ENV) {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                return std::path::PathBuf::from(trimmed);
-            }
+    fn locate_powershell() -> Result<std::path::PathBuf, SetupFailure> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buffer = vec![0u16; 32768];
+        let length =
+            unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 || length >= buffer.len() {
+            return Err(SetupFailure::new(
+                SetupFailureKind::Other,
+                "cannot locate Windows system directory",
+            ));
         }
-        std::path::PathBuf::from("powershell.exe")
-    }
-
-    fn firewall_timeout() -> std::time::Duration {
-        if let Ok(custom) = std::env::var(FIREWALL_TIMEOUT_MS_ENV) {
-            if let Ok(ms) = custom.trim().parse::<u64>() {
-                return std::time::Duration::from_millis(ms);
-            }
-        }
-        std::time::Duration::from_secs(60)
+        Ok(
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]))
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        )
     }
 
     /// How long the app waits for the helper before it gives up and terminates it. Installing a
@@ -1504,9 +1388,10 @@ mod windows {
         }
     }
 
-    fn run_powershell_script(
+    pub(super) fn run_powershell_script(
         script: &str,
         timeout_detail: &str,
+        timeout: std::time::Duration,
     ) -> Result<Option<i32>, SetupFailure> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let executable = std::env::current_exe().map_err(|error| {
@@ -1516,7 +1401,9 @@ mod windows {
             )
         })?;
         let encoded_bootstrap = encode_powershell_command(POWERSHELL_STDIN_BOOTSTRAP);
-        let mut child = std::process::Command::new(locate_powershell())
+        let powershell = locate_powershell()?;
+        let system_modules = powershell.with_file_name("Modules");
+        let mut child = std::process::Command::new(&powershell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1524,10 +1411,12 @@ mod windows {
                 &encoded_bootstrap,
             ])
             .env("SHAPRINT_FIREWALL_EXE", executable)
+            .env("PSModulePath", system_modules)
+            .current_dir(powershell.with_file_name(""))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|error| {
                 SetupFailure::new(
@@ -1535,20 +1424,46 @@ mod windows {
                     format!("cannot run Windows firewall script: {error}"),
                 )
             })?;
-        if let Some(mut stdin) = child.stdin.take() {
+        let deadline = std::time::Instant::now() + timeout;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SetupFailure::new(
+                SetupFailureKind::Other,
+                "Windows firewall script input unavailable",
+            ));
+        };
+        let script = script.as_bytes().to_vec();
+        let writer = std::thread::spawn(move || {
             use std::io::Write;
-            let _ = stdin.write_all(script.as_bytes());
-        }
-        let deadline = std::time::Instant::now() + firewall_timeout();
+            stdin.write_all(&script)
+        });
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return Ok(status.code()),
+                Ok(Some(status)) => {
+                    writer
+                        .join()
+                        .map_err(|_| {
+                            SetupFailure::new(
+                                SetupFailureKind::Other,
+                                "Windows firewall script input failed",
+                            )
+                        })?
+                        .map_err(|_| {
+                            SetupFailure::new(
+                                SetupFailureKind::Other,
+                                "cannot send Windows firewall script",
+                            )
+                        })?;
+                    return Ok(status.code());
+                }
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = writer.join();
                     return Err(SetupFailure::new(
                         SetupFailureKind::TimedOut,
                         timeout_detail,
@@ -1557,6 +1472,7 @@ mod windows {
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = writer.join();
                     return Err(SetupFailure::new(
                         SetupFailureKind::Other,
                         format!("cannot wait for Windows firewall script: {error}"),
@@ -1570,7 +1486,17 @@ mod windows {
     /// different name. A restricted rule is not proof that LAN Clients can reach ShaPrint.
     pub(super) fn inbound_sharing_status() -> Result<InboundFirewallStatus, SetupFailure> {
         let script = build_firewall_inspection_script(&inbound_rules());
-        match run_powershell_script(&script, "Windows firewall access check timed out")? {
+        classify_firewall_status(run_powershell_script(
+            &script,
+            "Windows firewall access check timed out",
+            std::time::Duration::from_secs(60),
+        )?)
+    }
+
+    pub(super) fn classify_firewall_status(
+        code: Option<i32>,
+    ) -> Result<InboundFirewallStatus, SetupFailure> {
+        match code {
             Some(0) => Ok(InboundFirewallStatus::Allowed),
             Some(2) => Ok(InboundFirewallStatus::MissingRules),
             Some(4) => Ok(InboundFirewallStatus::BlockedByRule),
@@ -1582,87 +1508,30 @@ mod windows {
         }
     }
 
-    /// Lets clients reach this server through the Windows firewall.
-    ///
-    /// Two things have to get in: the IPPS requests a client sends to the endpoint's port, and the
-    /// discovery queries a client sends to the ports a responder may have taken (ADR 0004).
-    ///
-    /// Conflicting local inbound Block rules targeting the ShaPrint executable or its dedicated
-    /// ports are removed first (explicit Block rules always override Allow rules in Windows
-    /// Firewall), followed by removing and re-creating ShaPrint's named Allow rules.
+    /// Adds missing Allow rules only. Recheck effective policy even for direct helper invocations.
     fn allow_inbound_sharing() -> Result<(), SetupFailure> {
-        let rules = inbound_rules();
-        let unblock_script = build_firewall_unblock_script(&rules);
-        match run_powershell_script(&unblock_script, "Windows firewall unblock step timed out")? {
-            Some(0) => {}
-            code => {
-                let code_display = code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "unknown".to_owned());
+        match inbound_sharing_status()? {
+            InboundFirewallStatus::Allowed => return Ok(()),
+            InboundFirewallStatus::BlockedByRule | InboundFirewallStatus::BlockedByPolicy => {
                 return Err(SetupFailure::new(
                     SetupFailureKind::Other,
-                    format!(
-                        "failed to remove conflicting Windows firewall Block rules (exit code {code_display})"
-                    ),
+                    "Windows firewall policy blocks Server Sharing; contact your administrator",
                 ));
             }
+            InboundFirewallStatus::MissingRules => {}
         }
-
-        remove_rule("ShaPrint (8631)");
-        remove_rule("ShaPrint discovery (5353)");
-        remove_rule("ShaPrint discovery (5354)");
-        for rule in &rules {
-            remove_rule(&rule.name);
+        let script = build_firewall_allow_script(&inbound_rules());
+        match run_powershell_script(
+            &script,
+            "Windows firewall setup timed out",
+            std::time::Duration::from_secs(60),
+        )? {
+            Some(0) => Ok(()),
+            _ => Err(SetupFailure::new(
+                SetupFailureKind::Other,
+                "cannot add Windows firewall Allow rules",
+            )),
         }
-
-        for rule in &rules {
-            let args = netsh_add_rule_args(rule);
-            let arg_slices: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            run("netsh", &arg_slices)?;
-        }
-        Ok(())
-    }
-
-    /// Removes one rule if it exists; a rule that is not there yet is not a failure.
-    fn remove_rule(name: &str) {
-        let _ = run(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                &format!("name={name}"),
-            ],
-        );
-    }
-
-    fn run(program: &str, arguments: &[&str]) -> Result<(), SetupFailure> {
-        // The parent is a GUI process with no console: without this flag Windows would flash a
-        // console window for every configuration command.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let output = std::process::Command::new(program)
-            .args(arguments)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|error| {
-                SetupFailure::new(
-                    SetupFailureKind::Unsupported,
-                    format!("cannot run {program}: {error}"),
-                )
-            })?;
-        if output.status.success() {
-            return Ok(());
-        }
-        Err(SetupFailure::new(
-            SetupFailureKind::Other,
-            format!(
-                "{program} exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ))
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -1981,13 +1850,9 @@ mod tests {
         assert_eq!(rules[1].port, 48633);
         assert_eq!(rules[1].name, "ShaPrint discovery (48633)");
 
-        for rule in &rules {
-            let args = netsh_add_rule_args(rule);
-            assert!(args.contains(&"remoteip=any".to_owned()));
-            assert!(args.contains(&"profile=any".to_owned()));
-            assert!(args.contains(&"dir=in".to_owned()));
-            assert!(args.contains(&"action=allow".to_owned()));
-        }
+        let script = build_windows_firewall_allow_script(&rules);
+        assert!(script.contains("-Profile Any -RemoteAddress Any"));
+        assert!(script.contains("-Direction Inbound -Action Allow"));
     }
 
     #[test]
@@ -1996,156 +1861,121 @@ mod tests {
         let _ = windows::is_elevated();
     }
 
-    #[cfg(windows)]
-    static WIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     #[cfg(windows)]
-    fn windows_firewall_inspection_uses_testing_seam_and_reports_allowed() {
-        let _lock = WIN_ENV_LOCK.lock().unwrap();
-        let dir = crate::test_support::temporary_directory("win-fw-seam-test");
-        std::fs::create_dir_all(&dir).expect("creates temp dir");
-        let fake_cmd = dir.join("fake-ps.cmd");
-        std::fs::write(&fake_cmd, "@echo off\r\nexit 0\r\n").expect("writes fake script");
-
-        std::env::set_var(windows::POWERSHELL_CMD_ENV, &fake_cmd);
-        let broker = SystemElevation::new();
-        let allowed = broker.inbound_sharing_allowed();
-        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
-
-        assert!(allowed.expect("inspection succeeds"));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn windows_firewall_inspection_reports_disallowed_when_rules_missing() {
-        let _lock = WIN_ENV_LOCK.lock().unwrap();
-        let dir = crate::test_support::temporary_directory("win-fw-disallowed-test");
-        std::fs::create_dir_all(&dir).expect("creates temp dir");
-        let fake_cmd = dir.join("fake-ps.cmd");
-        std::fs::write(&fake_cmd, "@echo off\r\nexit 2\r\n").expect("writes fake script");
-
-        std::env::set_var(windows::POWERSHELL_CMD_ENV, &fake_cmd);
-        let broker = SystemElevation::new();
-        let allowed = broker.inbound_sharing_allowed();
-        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
-
-        assert!(!allowed.expect("inspection succeeds"));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn windows_firewall_inspection_reports_blocked_by_rule_on_exit_4() {
-        let _lock = WIN_ENV_LOCK.lock().unwrap();
-        let dir = crate::test_support::temporary_directory("win-fw-blocked-test");
-        std::fs::create_dir_all(&dir).expect("creates temp dir");
-        let fake_cmd = dir.join("fake-ps.cmd");
-        std::fs::write(&fake_cmd, "@echo off\r\nexit 4\r\n").expect("writes fake script");
-
-        std::env::set_var(windows::POWERSHELL_CMD_ENV, &fake_cmd);
-        let broker = SystemElevation::new();
-        let status = broker.inbound_sharing_status();
-        let allowed = broker.inbound_sharing_allowed();
-        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
-
-        assert_eq!(
-            status.expect("inspection succeeds"),
-            InboundFirewallStatus::BlockedByRule
-        );
-        assert!(!allowed.expect("inspection succeeds"));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn windows_firewall_inspection_reports_blocked_by_policy_on_exit_5() {
-        let _lock = WIN_ENV_LOCK.lock().unwrap();
-        let dir = crate::test_support::temporary_directory("win-fw-policy-test");
-        std::fs::create_dir_all(&dir).expect("creates temp dir");
-        let fake_cmd = dir.join("fake-ps.cmd");
-        std::fs::write(&fake_cmd, "@echo off\r\nexit 5\r\n").expect("writes fake script");
-
-        std::env::set_var(windows::POWERSHELL_CMD_ENV, &fake_cmd);
-        let broker = SystemElevation::new();
-        let status = broker.inbound_sharing_status();
-        let allowed = broker.inbound_sharing_allowed();
-        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
-
-        assert_eq!(
-            status.expect("inspection succeeds"),
-            InboundFirewallStatus::BlockedByPolicy
-        );
-        assert!(!allowed.expect("inspection succeeds"));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn windows_firewall_inspection_reports_error_on_script_failure() {
-        let _lock = WIN_ENV_LOCK.lock().unwrap();
-        let dir = crate::test_support::temporary_directory("win-fw-error-test");
-        std::fs::create_dir_all(&dir).expect("creates temp dir");
-        let fake_cmd = dir.join("fake-ps.cmd");
-        std::fs::write(&fake_cmd, "@echo off\r\nexit 3\r\n").expect("writes fake script");
-
-        std::env::set_var(windows::POWERSHELL_CMD_ENV, &fake_cmd);
-        let broker = SystemElevation::new();
-        let failure = broker
-            .inbound_sharing_allowed()
-            .expect_err("must fail on exit 3");
-        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
-
-        assert_eq!(failure.kind(), SetupFailureKind::Other);
-        assert!(failure
-            .detail()
-            .contains("cannot read Windows firewall rules"));
+    fn windows_firewall_inspection_classifies_real_powershell_exit_codes() {
+        use std::time::Duration;
+        for (code, expected) in [
+            (0, InboundFirewallStatus::Allowed),
+            (2, InboundFirewallStatus::MissingRules),
+            (4, InboundFirewallStatus::BlockedByRule),
+            (5, InboundFirewallStatus::BlockedByPolicy),
+        ] {
+            let status = windows::run_powershell_script(
+                &format!("exit {code}"),
+                "test timed out",
+                Duration::from_secs(10),
+            )
+            .expect("runs PowerShell");
+            assert_eq!(windows::classify_firewall_status(status).unwrap(), expected);
+        }
+        assert!(windows::classify_firewall_status(Some(3)).is_err());
     }
 
     #[test]
     #[cfg(windows)]
     fn windows_firewall_inspection_reports_timeout() {
-        let _lock = WIN_ENV_LOCK.lock().unwrap();
-        let dir = crate::test_support::temporary_directory("win-fw-timeout-test");
-        std::fs::create_dir_all(&dir).expect("creates temp dir");
-        let fake_cmd = dir.join("fake-ps.cmd");
-        // ping 127.0.0.1 -n 4 sleeps ~3 seconds
-        std::fs::write(
-            &fake_cmd,
-            "@echo off\r\nping 127.0.0.1 -n 4 >nul\r\nexit 0\r\n",
+        let failure = windows::run_powershell_script(
+            "Start-Sleep -Seconds 3; exit 0",
+            "test timed out",
+            std::time::Duration::from_millis(100),
         )
-        .expect("writes fake script");
-
-        std::env::set_var(windows::POWERSHELL_CMD_ENV, &fake_cmd);
-        std::env::set_var(windows::FIREWALL_TIMEOUT_MS_ENV, "100");
-        let broker = SystemElevation::new();
-        let failure = broker.inbound_sharing_allowed().expect_err("must time out");
-        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
-        std::env::remove_var(windows::FIREWALL_TIMEOUT_MS_ENV);
-
+        .expect_err("must time out");
         assert_eq!(failure.kind(), SetupFailureKind::TimedOut);
     }
 
     #[test]
     #[cfg(windows)]
     fn windows_firewall_live_powershell_inspection_resolves_promptly() {
-        let _lock = WIN_ENV_LOCK.lock().unwrap();
-        // Ensure no mock overrides are active so it exercises live powershell.exe
-        std::env::remove_var(windows::POWERSHELL_CMD_ENV);
-        std::env::remove_var(windows::FIREWALL_TIMEOUT_MS_ENV);
-
         let start = std::time::Instant::now();
-        let broker = SystemElevation::new();
-        let result = broker.inbound_sharing_allowed();
-        let elapsed = start.elapsed();
-
+        let result = SystemElevation::new().inbound_sharing_allowed();
         assert!(
             result.is_ok(),
             "live firewall inspection should succeed: {result:?}"
         );
-        // Must complete well under the 60-second deadline (cold CI runners take ~10-15s to
-        // initialize Windows Firewall CIM providers on first query).
-        assert!(
-            elapsed < std::time::Duration::from_secs(30),
-            "firewall inspection took too long: {elapsed:?}"
-        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn firewall_port_matching_handles_ranges_and_restricted_remote_ports() {
+        // Execute the production matcher with synthetic filters, never touching the machine firewall.
+        let script = build_windows_firewall_inspection_script(&inbound_rules());
+        let functions = script.split("try {\n").next().unwrap();
+        let fixture = r#"
+$filter = [pscustomobject]@{ Protocol = 'TCP'; LocalPort = @('80','48630-48635'); RemotePort = '1234' }
+if (-not (PortIncludes $filter TCP 48631)) { exit 10 }
+if (PortIncludes $filter UDP 48631) { exit 11 }
+if (PortIncludes $filter TCP 48636) { exit 12 }
+if (PortMatchesExact $filter TCP 48631) { exit 13 }
+$filter.RemotePort = 'Any'
+if (-not (PortMatchesExact $filter TCP 48631)) { exit 14 }
+exit 0
+"#;
+        let status = windows::run_powershell_script(
+            &format!("{functions}\n{fixture}"),
+            "test timed out",
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(status, Some(0));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn firewall_inspection_detects_discovery_block_before_missing_ipps_allow() {
+        // Mock cmdlets with controlled objects; no firewall reads or writes occur.
+        let fixture = r#"
+function Import-Module { param($Name, $ErrorAction) }
+function Get-NetFirewallProfile { param($PolicyStore, $ErrorAction) [pscustomobject]@{Name='Private'; Enabled='True'; AllowInboundRules='True'; DefaultInboundAction='Block'} }
+function Get-NetFirewallRule { param($PolicyStore, $DisplayName, $ErrorAction) [pscustomobject]@{InstanceID='block'; Profile='Private'; Direction='Inbound'; Action='Block'; Enabled='True'} }
+function Get-NetFirewallPortFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$Rule) process { [pscustomobject]@{InstanceID='block'; Protocol='UDP'; LocalPort='48630-48635'; RemotePort='Any'} } }
+function Get-NetFirewallApplicationFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{Program='Any'; Package='Any'} }
+function Get-NetFirewallServiceFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{Service='Any'} }
+function Get-NetFirewallAddressFilter { param($AssociatedNetFirewallRule, $ErrorAction) [pscustomobject]@{RemoteAddress='Any'} }
+"#;
+        let script = build_windows_firewall_inspection_script(&inbound_rules());
+        let result = windows::run_powershell_script(
+            &format!("{fixture}\n{script}"),
+            "mock inspection timed out",
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(result, Some(4));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn firewall_allow_setup_preserves_existing_rules_and_adds_only_missing_rule() {
+        let fixture = r#"
+function Import-Module { param($Name, $ErrorAction) }
+function Get-NetFirewallRule { param($PolicyStore, $ErrorAction) @([pscustomobject]@{Name='ShaPrint.Managed.Inbound.TCP.48631';Action='Allow'},[pscustomobject]@{Name='Administrator block';Action='Block'}) }
+$script:added = @()
+function New-NetFirewallRule { param($PolicyStore,$Name,$DisplayName,$Direction,$Action,$Enabled,$Protocol,$LocalPort,$Profile,$RemoteAddress,$ErrorAction)
+  if ($Action -ne 'Allow' -or $Direction -ne 'Inbound') { throw 'unexpected rule' }
+  $script:added += $Name
+}
+function Remove-NetFirewallRule { throw 'must never remove a rule' }
+function Set-NetFirewallRule { throw 'must never change a rule' }
+"#;
+        let script = build_windows_firewall_allow_script(&inbound_rules()).replace("  exit 0", "  if ($script:added.Count -ne 1 -or $script:added[0] -ne 'ShaPrint.Managed.Inbound.UDP.48633') { exit 19 }\n  exit 0");
+        let result = windows::run_powershell_script(
+            &format!("{fixture}\n{script}"),
+            "mock setup timed out",
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(result, Some(0));
     }
 
     #[test]
@@ -2163,7 +1993,7 @@ mod tests {
         // Verifies ActiveStore policy inspection
         assert!(script.contains("PolicyStore ActiveStore"));
         // Verifies conflicting block rules and policy inspection
-        assert!(script.contains("Action Block"));
+        assert!(script.contains("$_.Action -eq 'Block'"));
         assert!(script.contains("BlocksClients"));
         assert!(script.contains("exit 4"));
         assert!(script.contains("exit 5"));
@@ -2173,28 +2003,14 @@ mod tests {
     }
 
     #[test]
-    fn test_windows_firewall_unblock_script_generation() {
-        let rules = inbound_rules();
-        let script = build_windows_firewall_unblock_script(&rules);
-
-        // Targets only local PersistentStore enabled inbound Block rules
-        assert!(script.contains(
-            "-PolicyStore PersistentStore -Action Block -Enabled True -Direction Inbound"
-        ));
-        // Aligns scope with BlocksClients (active profile, service=Any, non-loopback)
-        assert!(script.contains("OverlapsActiveProfile"));
-        assert!(script.contains("BlocksClientsScope"));
-        assert!(script.contains("Get-NetFirewallServiceFilter"));
-        assert!(script.contains("Get-NetFirewallAddressFilter"));
-        // Removes app-targeted block rules matching the ShaPrint executable
-        assert!(script.contains("SHAPRINT_FIREWALL_EXE"));
-        assert!(script.contains("Remove-NetFirewallRule"));
-        // Removes exact port-targeted block rules for ShaPrint dedicated ports only
-        assert!(script.contains("Port = '48631'"));
-        assert!(script.contains("Port = '48633'"));
-        assert!(script.contains("PortMatchesExact"));
-        // Never uses PortMatchesAny (must not delete machine-wide Program=Any + LocalPort=Any blocks)
-        assert!(!script.contains("PortMatchesAny"));
+    fn firewall_setup_only_adds_missing_managed_allow_rules() {
+        let script = build_windows_firewall_allow_script(&inbound_rules());
+        assert!(script.contains("ShaPrint.Managed.Inbound.TCP.48631"));
+        assert!(script.contains("ShaPrint.Managed.Inbound.UDP.48633"));
+        assert!(script.contains("New-NetFirewallRule"));
+        assert!(script.contains("$_.Name -eq $target.Name"));
+        assert!(!script.contains("Remove-NetFirewallRule"));
+        assert!(!script.contains("Set-NetFirewallRule"));
     }
 
     #[test]
