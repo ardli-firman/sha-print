@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { execGh, execGit } from "./git";
 import {
   canAdvanceFeed,
+  isIdenticalFeedMetadata,
   prepareFeedMetadata,
   validateFeedUpdate,
   type UpdaterMetadata,
@@ -111,6 +112,18 @@ export async function updateNightlyFeed(options: {
   });
 
   const currentFeed = await client.getFeedMetadata(feedTag);
+  const structureCheck = validateFeedUpdate({
+    newMetadata: preparedMetadata,
+    currentFeedMetadata: null,
+  });
+  if (!structureCheck.allowed) {
+    throw new Error(`Feed update rejected: ${structureCheck.reason}`);
+  }
+
+  if (currentFeed && isIdenticalFeedMetadata(preparedMetadata, currentFeed)) {
+    return;
+  }
+
   const validation = validateFeedUpdate({
     newMetadata: preparedMetadata,
     currentFeedMetadata: currentFeed,

@@ -1,11 +1,16 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   executePrunePlan,
   publishNightlyRelease,
+  updateNightlyFeed,
   type ExistingRelease,
   type NightlyPublishClient,
   type ReleaseClient,
 } from "./publish";
+import type { UpdaterMetadata } from "./feed";
 import type { PrunePlan } from "./prune";
 
 describe("prune automation execution", () => {
@@ -222,5 +227,110 @@ describe("nightly release publish and retry idempotency", () => {
         assetPaths: assets,
       }),
     ).rejects.toThrow(/not a prerelease/);
+  });
+});
+
+describe("nightly feed update retry idempotency", () => {
+  const version = "3.4.7-nightly.42";
+  const tag = `v${version}`;
+  const url = `https://github.com/ardli-firman/sha-print/releases/download/${tag}/ShaPrint_${version}_x64-setup.exe`;
+  const baseMetadata: UpdaterMetadata = {
+    version,
+    notes: "notes",
+    pub_date: "2026-12-30T00:00:00.000Z",
+    platforms: {
+      "windows-x86_64": { signature: "sig-42", url },
+      "windows-x86_64-nsis": { signature: "sig-42", url },
+    },
+  };
+
+  let tempDir: string;
+  let latestJsonPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "nightly-feed-retry-"));
+    latestJsonPath = join(tempDir, "latest.json");
+    writeFileSync(latestJsonPath, JSON.stringify(baseMetadata, null, 2));
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("treats an identical already-updated feed (same version, URLs, signatures) as an idempotent retry success", async () => {
+    let uploads = 0;
+    const client: ReleaseClient = {
+      listReleases: async () => [],
+      getFeedMetadata: async () => ({
+        ...baseMetadata,
+        pub_date: "2026-12-30T00:05:00.000Z", // different timestamp on retry
+      }),
+      uploadFeedAsset: async () => {
+        uploads++;
+      },
+      deleteReleaseAndTag: async () => {},
+    };
+
+    await updateNightlyFeed({
+      client,
+      feedTag: "nightly",
+      targetTag: tag,
+      latestJsonPath,
+    });
+
+    expect(uploads).toBe(0);
+  });
+
+  it("rejects same-version feed metadata when signature or URL conflicts", async () => {
+    let uploads = 0;
+    const client: ReleaseClient = {
+      listReleases: async () => [],
+      getFeedMetadata: async () => ({
+        ...baseMetadata,
+        platforms: {
+          "windows-x86_64": { signature: "different-sig", url },
+          "windows-x86_64-nsis": { signature: "different-sig", url },
+        },
+      }),
+      uploadFeedAsset: async () => {
+        uploads++;
+      },
+      deleteReleaseAndTag: async () => {},
+    };
+
+    await expect(
+      updateNightlyFeed({
+        client,
+        feedTag: "nightly",
+        targetTag: tag,
+        latestJsonPath,
+      }),
+    ).rejects.toThrow(/Feed update rejected/);
+    expect(uploads).toBe(0);
+  });
+
+  it("still rejects downgrades to an older version", async () => {
+    let uploads = 0;
+    const client: ReleaseClient = {
+      listReleases: async () => [],
+      getFeedMetadata: async () => ({
+        ...baseMetadata,
+        version: "3.4.7-nightly.43",
+      }),
+      uploadFeedAsset: async () => {
+        uploads++;
+      },
+      deleteReleaseAndTag: async () => {},
+    };
+
+    await expect(
+      updateNightlyFeed({
+        client,
+        feedTag: "nightly",
+        targetTag: tag,
+        latestJsonPath,
+      }),
+    ).rejects.toThrow(/cannot move feed backward/);
+    expect(uploads).toBe(0);
   });
 });
