@@ -1,0 +1,20 @@
+[profile.default]
+retries = 0
+fail-fast = false
+slow-timeout = "5s"
+final-status-level = "slow"
+
+[profile.ci]
+status-level = "slow"
+failure-output = "immediate-final"
+
+# Processes do not share the tests' CUPS_MUTEX or the user's lpoptions lock.
+[test-groups]
+spooler = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = '''
+  test(/cups|lpoptions|linux_test_print|windows_native_diagnostics|windows_schtasks/)
+  | binary(/^(linux_.*|guided_troubleshooting_qualification|local_troubleshooting_native|windows_.*|live_windows_driverless)$/)
+'''
+test-group = "spooler"

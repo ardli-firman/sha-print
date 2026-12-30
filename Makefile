@@ -1,5 +1,7 @@
 .PHONY: landing-dev landing-refresh landing-check landing-build landing-deploy help keys release-nightly release-patch release-minor release-major release-android-patch release-android-minor release-android-major test test-android build-android-debug apk-debug build-android-release build-android-apk build-rpm build-deb publish-linux-repo smoke-rpm-almalinux9 smoke-rpm-almalinux10 smoke-deb-ubuntu2204 smoke-deb-ubuntu2404 smoke-deb-debian11 smoke-deb-debian12 smoke-channel-switch typecheck check lint
 
+.PHONY: test-nextest bench-nextest bench-nextest-cold
+
 help:
 	@echo "Available commands in ShaPrint:"
 	@echo "  make landing-dev           - Preview the landing page locally"
@@ -16,6 +18,9 @@ help:
 	@echo "  make release-android-minor - Bump Android minor version (x.Y+1.0), increment versionCode, commit, and create git tag"
 	@echo "  make release-android-major - Bump Android major version (X+1.0.0), increment versionCode, commit, and create git tag"
 	@echo "  make test                  - Run all frontend, backend, and nightly script tests"
+	@echo "  make test-nextest          - Run Rust tests with Nextest and Cargo doctests"
+	@echo "  make bench-nextest         - Compare warm Rust test runs (optional: SCOPE=--integration)"
+	@echo "  make bench-nextest-cold    - Also measure two fresh builds in temporary directories"
 	@echo "  make test-android          - Run Android client unit tests"
 	@echo "  make build-android-debug   - Build Android client debug APK (alias: make apk-debug)"
 	@echo "  make build-android-release - Build Android client release App Bundle (.aab) for Play Store"
@@ -61,6 +66,15 @@ test:
 	bun test scripts/nightly/
 	bun run --filter shaprint-desktop test
 	cd apps/desktop/src-tauri && cargo test
+
+test-nextest:
+	cd apps/desktop/src-tauri && bun scripts/test-runner.ts run $(SCOPE)
+
+bench-nextest:
+	cd apps/desktop/src-tauri && bun scripts/test-runner.ts bench $(SCOPE)
+
+bench-nextest-cold:
+	cd apps/desktop/src-tauri && bun scripts/test-runner.ts bench --cold $(SCOPE)
 
 test-android:
 	cd apps/android && ./gradlew test

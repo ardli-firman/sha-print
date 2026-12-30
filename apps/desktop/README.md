@@ -105,10 +105,55 @@ cargo clippy --no-default-features --all-targets -- -D warnings
 cargo test --no-default-features
 ```
 
-The default `desktop` feature enables Tauri/Wry for the Windows application and needs that target's
-Tauri prerequisites, so the window, tray, and IPC glue in `lib.rs` and `src/ipc` are compiled and
-checked by the Windows CI job (`.github/workflows/desktop-ci.yml`) rather than on a Linux
-workstation.
+Desktop CI runs the default `desktop` feature on Windows and Ubuntu 24.04. The Linux job
+installs Tauri and CUPS dependencies and checks for the binaries used by the isolated
+spooler tests. The native Windows Client queue and Task Scheduler checks remain separate
+Cargo commands on the Windows runner.
+
+### Optional Nextest runs
+
+Normal PRs, pushes, Nightly and `make test` keep using Cargo. To try Nextest locally, install
+[cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) on PATH. CI pins
+0.9.155. The Bun wrapper also looks in `src-tauri/target/tools/nextest` if the command
+is absent on PATH. A project-local copy is removed by `cargo clean`.
+
+From `apps/desktop/src-tauri` with Bun, Rust and the desktop prerequisites installed,
+run one of the following commands. Windows needs an elevated terminal for the full
+suite because the application binaries require elevation. A restricted session can
+use `--integration` to run only the top-level integration test files.
+
+| Command | Purpose |
+| --- | --- |
+| `bun scripts/test-runner.ts run` | Run Nextest followed by `cargo test --doc` |
+| `bun scripts/test-runner.ts run --integration` | Run integration tests only |
+| `bun scripts/test-runner.ts bench` | Compare full warm test runs |
+| `bun scripts/test-runner.ts bench --integration` | Compare integration tests only |
+| `bun scripts/test-runner.ts bench --cold` | Add one empty-target build and test per runner |
+
+The repository-root equivalents are `make test-nextest`, `make bench-nextest`, and
+`make bench-nextest-cold`. Append `SCOPE=--integration` for the smaller scope.
+With Nextest on PATH, `cargo nextest run --test sharing` selects a single integration
+target. Use `cargo nextest show-config test-groups -P ci` to inspect serialization.
+Both profiles disable retries, report tests over five seconds and serialize tests
+sharing spooler state. Ignored native tests remain opt-in.
+
+### Comparing runners
+
+Under **Actions → Desktop CI → Run workflow**, choose a `rust_runner` value of
+`cargo`, `nextest`, `benchmark` or `benchmark-cold`. Leave `benchmark_sccache` off
+when comparing runners. Benchmark mode prebuilds the test binaries and alternates
+the order for three pairs of runs. The job summary shows wall-clock seconds including
+test discovery, execution and runner startup. The full suite runs doctests once
+outside the timed commands. A failed command stops the comparison.
+
+Cold mode fetches host dependencies before measuring and uses a separate empty
+target directory per runner. It requires space for another full build. It preserves
+the regular target directory and shares the Cargo registry. Compare medians for the
+same OS, commit and scope. Check the passed and skipped test counts in the logs.
+Consider switching the default only after a repeatable 20% or greater reduction
+on full warm runs without regressions in coverage or reliability.
+
+### Rust integration tests
 
 `tests/sharing.rs` covers query behavior and sharing lifecycle. `tests/print_jobs.rs` submits a
 Print-Job through a live TLS/IPPS endpoint with a fake printer adapter, including authorization,

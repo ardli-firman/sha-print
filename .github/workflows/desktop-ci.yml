@@ -16,6 +16,11 @@ on:
       - '.github/workflows/desktop-ci.yml'
   workflow_dispatch:
     inputs:
+      rust_runner:
+        description: Rust tests on Windows and Linux (benchmark-cold also rebuilds twice)
+        type: choice
+        options: [cargo, nextest, benchmark, benchmark-cold]
+        default: cargo
       benchmark_sccache:
         description: Compare sccache with the standard Rust cache on this run
         type: boolean
@@ -31,8 +36,16 @@ defaults:
 
 jobs:
   rust:
-    name: Rust (format, clippy, tests)
-    runs-on: windows-latest
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Rust (format, clippy, tests)
+          - os: ubuntu-24.04
+            label: Rust (Linux, CUPS)
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: apps/desktop/src-tauri
@@ -45,6 +58,17 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Install Tauri and isolated CUPS test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            cups cups-client cups-filters cups-filters-core-drivers cups-ipp-utils cups-bsd ghostscript
+          for tool in /usr/sbin/cupsd /usr/sbin/lpadmin /usr/sbin/cupsfilter /usr/bin/driverless /usr/bin/lpoptions; do
+            test -x "$tool" || { echo "::error::Missing $tool"; exit 1; }
+          done
 
       - uses: mozilla-actions/sccache-action@v0.0.11
         if: inputs.benchmark_sccache
@@ -84,10 +108,26 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Test
+      - name: Test with Cargo
+        if: ${{ !inputs.rust_runner || inputs.rust_runner == 'cargo' }}
         run: cargo test
 
+      - name: Install Nextest
+        if: inputs.rust_runner && inputs.rust_runner != 'cargo'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.155
+
+      - name: Test with Nextest and run doctests
+        if: inputs.rust_runner == 'nextest'
+        run: bun scripts/test-runner.ts run
+
+      - name: Compare Cargo and Nextest and run doctests
+        if: startsWith(inputs.rust_runner, 'benchmark')
+        run: bun scripts/test-runner.ts bench ${{ inputs.rust_runner == 'benchmark-cold' && '--cold' || '' }}
+
       - name: Prepare native Windows diagnostics
+        if: runner.os == 'Windows'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -112,17 +152,19 @@ jobs:
           (Get-Service Spooler).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
 
       - name: Native Windows Client queue diagnostics runtime
+        if: runner.os == 'Windows'
         timeout-minutes: 5
         env:
           SHAPRINT_DIAGNOSTICS_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         run: cargo test --test windows_local_troubleshooting windows_native_diagnostics_are_self_contained -- --ignored --exact --nocapture --test-threads=1
 
       - name: Native Windows Task Scheduler XML verification
+        if: runner.os == 'Windows'
         timeout-minutes: 2
         run: cargo test --lib adapters::startup::tests::windows_schtasks_creates_and_round_trips_generated_task_xml -- --ignored --exact --nocapture
 
       - name: Clean up native diagnostics fixture
-        if: always()
+        if: always() && runner.os == 'Windows'
         shell: powershell
         env:
           SHAPRINT_DIAGNOSTICS_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
