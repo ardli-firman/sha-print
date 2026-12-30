@@ -434,6 +434,73 @@ pub async fn repair_printer_queue(
     }
 }
 
+/// Removes an existing native ShaPrint client queue from the local print spooler.
+#[tauri::command]
+pub async fn remove_printer_queue(
+    server_address: String,
+    printer_name: String,
+    control: State<'_, SharedControl>,
+) -> Result<ClientQueueDto, AppErrorDto> {
+    match control
+        .remove_client_queue(&server_address, &printer_name)
+        .await
+    {
+        Ok(queue) => {
+            log::info!(
+                "command=remove_printer_queue queue={} code=ok",
+                queue.queue_name
+            );
+            Ok(queue)
+        }
+        Err(error) => {
+            log::warn!(
+                "command=remove_printer_queue code={} message={}",
+                error.code_str(),
+                error
+            );
+            Err(AppErrorDto::from(&error))
+        }
+    }
+}
+
+/// Lists active and recent print jobs received by the Server sharing endpoint.
+#[tauri::command]
+pub async fn list_server_print_jobs(
+    control: State<'_, SharedControl>,
+) -> Result<Vec<crate::ipc::dto::ServerPrintJobDto>, AppErrorDto> {
+    control.list_server_print_jobs().await.map_err(|error| {
+        log::warn!(
+            "command=list_server_print_jobs code={} message={}",
+            error.code_str(),
+            error
+        );
+        AppErrorDto::from(&error)
+    })
+}
+
+/// Cancels a pending print job on the Server sharing endpoint.
+#[tauri::command]
+pub async fn cancel_server_print_job(
+    job_id: i32,
+    control: State<'_, SharedControl>,
+) -> Result<crate::ipc::dto::ServerPrintJobDto, AppErrorDto> {
+    match control.cancel_server_print_job(job_id).await {
+        Ok(job) => {
+            log::info!("command=cancel_server_print_job job_id={} code=ok", job.id);
+            Ok(job)
+        }
+        Err(error) => {
+            log::warn!(
+                "command=cancel_server_print_job job_id={} code={} message={}",
+                job_id,
+                error.code_str(),
+                error
+            );
+            Err(AppErrorDto::from(&error))
+        }
+    }
+}
+
 /// Reports which control plane this window administers: `local` (the in-process runtimes owned
 /// by this process) or `machine` (the `shaprintd` system daemon over its local socket).
 #[tauri::command]

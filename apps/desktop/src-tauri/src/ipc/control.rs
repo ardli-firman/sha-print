@@ -648,6 +648,69 @@ impl ControlPlane {
             }
         }
     }
+
+    /// Removes an existing machine-wide Client queue from the local print spooler.
+    pub async fn remove_client_queue(
+        &self,
+        address: &str,
+        printer: &str,
+    ) -> Result<ClientQueueDto, AppError> {
+        match self {
+            Self::Local(shell) => shell
+                .queue_installation()
+                .remove(address, printer)
+                .await
+                .map(|queue| ClientQueueDto::from(&queue)),
+            #[cfg(unix)]
+            Self::Machine(machine) => match machine
+                .run_mutation(ElevatedMutation::RemoveClientQueue {
+                    address: address.to_owned(),
+                    printer: printer.to_owned(),
+                })
+                .await?
+            {
+                ElevatedOutcome::Queue(queue) => Ok(queue),
+                other => Err(unexpected_outcome("remove the client queue", &other)),
+            },
+        }
+    }
+
+    /// Lists active and recent print jobs handled by the Server sharing endpoint.
+    pub async fn list_server_print_jobs(
+        &self,
+    ) -> Result<Vec<crate::ipc::dto::ServerPrintJobDto>, AppError> {
+        match self {
+            Self::Local(shell) => Ok(shell
+                .endpoint()
+                .recent_jobs()
+                .into_iter()
+                .map(crate::ipc::dto::ServerPrintJobDto::from)
+                .collect()),
+            #[cfg(unix)]
+            Self::Machine(machine) => machine.client.list_server_print_jobs().await,
+        }
+    }
+
+    /// Cancels a pending print job on the Server sharing endpoint.
+    pub async fn cancel_server_print_job(
+        &self,
+        job_id: i32,
+    ) -> Result<crate::ipc::dto::ServerPrintJobDto, AppError> {
+        match self {
+            Self::Local(shell) => shell
+                .endpoint()
+                .cancel_job(job_id)
+                .map(crate::ipc::dto::ServerPrintJobDto::from),
+            #[cfg(unix)]
+            Self::Machine(machine) => match machine
+                .run_mutation(ElevatedMutation::CancelServerPrintJob(job_id))
+                .await?
+            {
+                ElevatedOutcome::ServerPrintJob(job) => Ok(job),
+                other => Err(unexpected_outcome("cancel the print job", &other)),
+            },
+        }
+    }
 }
 
 #[cfg(unix)]
