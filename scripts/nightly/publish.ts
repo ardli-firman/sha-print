@@ -1,8 +1,10 @@
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { execGh } from "./git";
+import { execFileSync } from "node:child_process";
+import { execGh, execGit } from "./git";
 import {
   canAdvanceFeed,
+  isIdenticalFeedMetadata,
   prepareFeedMetadata,
   validateFeedUpdate,
   type UpdaterMetadata,
@@ -110,6 +112,18 @@ export async function updateNightlyFeed(options: {
   });
 
   const currentFeed = await client.getFeedMetadata(feedTag);
+  const structureCheck = validateFeedUpdate({
+    newMetadata: preparedMetadata,
+    currentFeedMetadata: null,
+  });
+  if (!structureCheck.allowed) {
+    throw new Error(`Feed update rejected: ${structureCheck.reason}`);
+  }
+
+  if (currentFeed && isIdenticalFeedMetadata(preparedMetadata, currentFeed)) {
+    return;
+  }
+
   const validation = validateFeedUpdate({
     newMetadata: preparedMetadata,
     currentFeedMetadata: currentFeed,
@@ -187,4 +201,189 @@ export async function pruneOldNightlyReleases(options: {
   });
 
   return executePrunePlan(plan, client);
+}
+
+export interface ExistingRelease {
+  tagName: string;
+  isDraft: boolean;
+  isPrerelease: boolean;
+}
+
+export interface NightlyPublishClient {
+  /** Returns the peeled commit SHA of a tag on the remote, or null if absent. */
+  getRemoteTagCommit(tag: string): Promise<string | null>;
+  /** Creates the annotated tag locally (verifying immutability if already present) and pushes it. */
+  createAndPushTag(tag: string, targetSha: string): Promise<void>;
+  /** Fetches existing release state for the tag, or null if no release exists yet. */
+  getRelease(tag: string): Promise<ExistingRelease | null>;
+  createDraftRelease(tag: string, title: string, notesFile: string): Promise<void>;
+  updateDraftRelease(tag: string, title: string, notesFile: string): Promise<void>;
+  uploadAssets(tag: string, assetPaths: string[]): Promise<void>;
+  publishRelease(tag: string): Promise<void>;
+}
+
+export class GhCliPublishClient implements NightlyPublishClient {
+  private cwd?: string;
+
+  constructor(cwd?: string) {
+    this.cwd = cwd;
+  }
+
+  async getRemoteTagCommit(tag: string): Promise<string | null> {
+    const out = execGit(
+      `git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}"`,
+      this.cwd,
+    );
+    if (!out) return null;
+    const lines = out
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const peeled = lines.find((line) => line.endsWith(`refs/tags/${tag}^{}`));
+    const chosen = peeled || lines.find((line) => line.endsWith(`refs/tags/${tag}`));
+    if (!chosen) return null;
+    return chosen.split(/\s+/)[0] ?? null;
+  }
+
+  async createAndPushTag(tag: string, targetSha: string): Promise<void> {
+    const scriptPath = resolve(this.cwd || process.cwd(), "scripts/nightly/tag-source.sh");
+    execFileSync("bash", [scriptPath], {
+      cwd: this.cwd,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, NIGHTLY_TAG: tag, TARGET_SHA: targetSha },
+    });
+    execGit(`git push origin "refs/tags/${tag}"`, this.cwd);
+  }
+
+  async getRelease(tag: string): Promise<ExistingRelease | null> {
+    try {
+      const out = execGh(`release view "${tag}" --json tagName,isDraft,isPrerelease`, this.cwd);
+      const parsed = JSON.parse(out) as ExistingRelease;
+      return {
+        tagName: parsed.tagName,
+        isDraft: Boolean(parsed.isDraft),
+        isPrerelease: Boolean(parsed.isPrerelease),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async createDraftRelease(tag: string, title: string, notesFile: string): Promise<void> {
+    execFileSync(
+      "gh",
+      [
+        "release",
+        "create",
+        tag,
+        "--verify-tag",
+        "--draft",
+        "--prerelease",
+        "--title",
+        title,
+        "--notes-file",
+        notesFile,
+      ],
+      { cwd: this.cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  }
+
+  async updateDraftRelease(tag: string, title: string, notesFile: string): Promise<void> {
+    execFileSync(
+      "gh",
+      ["release", "edit", tag, "--title", title, "--notes-file", notesFile, "--prerelease"],
+      { cwd: this.cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  }
+
+  async uploadAssets(tag: string, assetPaths: string[]): Promise<void> {
+    execFileSync("gh", ["release", "upload", tag, ...assetPaths, "--clobber"], {
+      cwd: this.cwd,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+
+  async publishRelease(tag: string): Promise<void> {
+    execFileSync("gh", ["release", "edit", tag, "--draft=false", "--prerelease"], {
+      cwd: this.cwd,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+}
+
+export function collectReleaseAssets(assetsDir: string): string[] {
+  const entries = readdirSync(assetsDir);
+  const setup = entries.find((name) => name.endsWith("-setup.exe"));
+  const sig = setup ? entries.find((name) => name === `${setup}.sig`) : undefined;
+  const latest = entries.find((name) => name === "latest.json");
+  if (!setup || !sig || !latest) {
+    throw new Error(
+      `Expected *-setup.exe, *-setup.exe.sig, and latest.json in ${assetsDir}`,
+    );
+  }
+  return [resolve(assetsDir, setup), resolve(assetsDir, sig), resolve(assetsDir, latest)];
+}
+
+/**
+ * Idempotently tags the target commit, creates or reuses a matching draft release,
+ * uploads signed assets with `--clobber`, and publishes the nightly prerelease.
+ *
+ * Immutable tags are strictly enforced: if `tag` already exists on the remote pointing
+ * to a different commit SHA, publishing aborts immediately without modifying the tag.
+ */
+export async function publishNightlyRelease(options: {
+  client?: NightlyPublishClient;
+  tag: string;
+  targetSha: string;
+  title: string;
+  notesFile: string;
+  assetsDir?: string;
+  assetPaths?: string[];
+  cwd?: string;
+}): Promise<"published" | "reused-draft-and-published" | "already-published"> {
+  if (!parseNightlyVersion(options.tag)) {
+    throw new Error(`Invalid nightly release tag: ${options.tag}`);
+  }
+  const client = options.client || new GhCliPublishClient(options.cwd);
+  const assetPaths =
+    options.assetPaths ??
+    (options.assetsDir ? collectReleaseAssets(options.assetsDir) : []);
+  if (assetPaths.length === 0) {
+    throw new Error("At least one release asset is required");
+  }
+
+  const remoteCommit = await client.getRemoteTagCommit(options.tag);
+  if (remoteCommit) {
+    if (remoteCommit.toLowerCase() !== options.targetSha.toLowerCase()) {
+      throw new Error(
+        `Immutable tag '${options.tag}' already points to ${remoteCommit} (expected ${options.targetSha})`,
+      );
+    }
+  } else {
+    await client.createAndPushTag(options.tag, options.targetSha);
+  }
+
+  const existing = await client.getRelease(options.tag);
+  if (existing) {
+    if (!existing.isDraft) {
+      if (!existing.isPrerelease) {
+        throw new Error(
+          `Existing published release '${options.tag}' is not a prerelease`,
+        );
+      }
+      return "already-published";
+    }
+    await client.updateDraftRelease(options.tag, options.title, options.notesFile);
+    await client.uploadAssets(options.tag, assetPaths);
+    await client.publishRelease(options.tag);
+    return "reused-draft-and-published";
+  }
+
+  await client.createDraftRelease(options.tag, options.title, options.notesFile);
+  await client.uploadAssets(options.tag, assetPaths);
+  await client.publishRelease(options.tag);
+  return "published";
 }

@@ -5,8 +5,12 @@ on:
     paths:
       - '.github/workflows/nightly-desktop.yml'
       - '.github/workflows/nightly-tag-ci.yml'
-      - 'scripts/nightly/tag-source.sh'
+      - 'scripts/nightly/**'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,9 +18,16 @@ permissions:
 jobs:
   nightly-tag:
     name: Annotated tag identity (no publish)
-    runs-on: windows-latest
+    # Exercise the same shell and Git environment used by the publish job.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # commit.test.ts checks HEAD~1
+
+      - uses: oven-sh/setup-bun@v2
+      - name: Test nightly automation
+        run: bun test scripts/nightly
 
       - name: Create an annotated tag without runner Git identity
         shell: bash

@@ -200,6 +200,31 @@ export async function runCli(args: string[]): Promise<void> {
     return;
   }
 
+  if (command === "publish-release") {
+    const targetTag = getArgValue(args, "--tag");
+    const targetSha = getArgValue(args, "--source-sha");
+    const notesFile = getArgValue(args, "--notes-file");
+    const assetsDir = getArgValue(args, "--assets-dir");
+
+    if (!targetTag || !targetSha || !notesFile || !assetsDir) {
+      throw new Error(
+        "--tag, --source-sha, --notes-file, and --assets-dir are required for publish-release",
+      );
+    }
+
+    const { publishNightlyRelease } = await import("./publish");
+    const outcome = await publishNightlyRelease({
+      tag: targetTag,
+      targetSha,
+      title: `ShaPrint ${targetTag} (Nightly)`,
+      notesFile: resolve(rootDir, notesFile),
+      assetsDir: resolve(rootDir, assetsDir),
+      cwd: rootDir,
+    });
+    console.log(`Nightly release ${targetTag}: ${outcome}`);
+    return;
+  }
+
   if (command === "update-feed") {
     const latestJsonPath = getArgValue(args, "--latest-json");
     const targetTag = getArgValue(args, "--tag");

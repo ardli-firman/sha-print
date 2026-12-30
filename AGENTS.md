@@ -49,7 +49,7 @@ On every task, implementation, review, or release discussion, **you must explici
 2. Title: Conventional Commit.
 3. Link issues in the template body: `Closes #N` auto-closes on merge into the default branch (`main`).
 4. Verification section: exact commands plus the observed output, and a runtime check of the changed surface. An unevidenced acceptance criterion is an open criterion — say so instead of asserting success.
-5. Mentions: request the review agent with `@ebra-reviewer review`, or @ a human reviewer.
+5. Mentions: optionally @ a human reviewer when needed.
 
 ```bash
 # 1. Write the filled template (comments removed) to a scratch file.

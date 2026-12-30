@@ -42,6 +42,35 @@ export function canAdvanceFeed(
 }
 
 /**
+ * Checks whether two updater metadata payloads describe the exact same version,
+ * platform set, download URLs, and signatures (ignoring pub_date/notes formatting).
+ */
+export function isIdenticalFeedMetadata(
+  candidate: UpdaterMetadata,
+  current: UpdaterMetadata,
+): boolean {
+  if (!candidate.version || candidate.version !== current.version) {
+    return false;
+  }
+  const candKeys = Object.keys(candidate.platforms || {}).sort();
+  const currKeys = Object.keys(current.platforms || {}).sort();
+  if (candKeys.length === 0 || candKeys.length !== currKeys.length) {
+    return false;
+  }
+  for (let i = 0; i < candKeys.length; i++) {
+    const key = candKeys[i];
+    if (key !== currKeys[i]) return false;
+    const a = candidate.platforms[key];
+    const b = current.platforms[key];
+    if (!a || !b) return false;
+    if (a.url.trim() !== b.url.trim() || a.signature.trim() !== b.signature.trim()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Validates updater metadata structure and ensures that advancing the feed
  * will not move the version backwards.
  */

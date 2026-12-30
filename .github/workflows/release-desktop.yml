@@ -28,12 +28,9 @@ jobs:
     steps:
       - name: Validate stable release tag
         shell: bash
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
           echo "Validating release tag: $TAG"
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Tag '$TAG' is not a valid stable version tag (expected format: vX.Y.Z). Nightly or prerelease tags cannot run the stable publishing workflow."
@@ -42,8 +39,6 @@ jobs:
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
       - name: Checkout code
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -56,12 +51,19 @@ jobs:
         with:
           bun-version: latest
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'apps/desktop/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
+          shared-key: desktop-release-${{ runner.os }}
           workspaces: apps/desktop/src-tauri
 
       - name: Install dependencies
@@ -90,11 +92,19 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          bash packaging/linux/deb/build-deb.sh
-          # Build generic RPM (works on any RPM-based distribution with systemd)
-          RPM_DIST=none bash packaging/linux/rpm/build-rpm.sh
-          # Build specific AlmaLinux 10 RPM
+          set -euo pipefail
+          # DEB builds against its own glibc baseline. Both RPMs use the host.
+          bash packaging/linux/deb/build-deb.sh &
+          deb_pid=$!
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --release --no-default-features --bin shaprintd --bin shaprintctl
+          export SHAPRINTD_BIN="$PWD/apps/desktop/src-tauri/target/release/shaprintd"
+          export SHAPRINTCTL_BIN="$PWD/apps/desktop/src-tauri/target/release/shaprintctl"
+          RPM_DIST=none bash packaging/linux/rpm/build-rpm.sh &
+          generic_pid=$!
           ALMALINUX_MAJOR=10 bash packaging/linux/rpm/build-rpm.sh
+          wait "$generic_pid"
+          wait "$deb_pid"
           (
             cd apps/desktop/src-tauri/target/rpm
             for f in *.rpm; do
