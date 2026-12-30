@@ -39,6 +39,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a client has to send its request before the connection is dropped.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bound live sockets before TLS handshakes or request body allocations.
+const MAX_CONNECTIONS: usize = 16;
 
 /// Serves public IPP queries and authorized Print-Job submissions for shared queues over TLS.
 pub struct IppsServer {
@@ -143,6 +145,11 @@ impl IppsServer {
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => {
+                        if connections.len() >= MAX_CONNECTIONS {
+                            // Close excess sockets promptly; do not allocate another TLS task.
+                            drop(stream);
+                            continue;
+                        }
                         let server_ctx = ServerClientContext {
                             tls: Arc::clone(&tls),
                             directory: Arc::clone(&directory),
@@ -285,6 +292,10 @@ where
         None => return respond(&mut write, "503 Service Unavailable", "text/plain", &[]).await,
     };
 
+    // The reservation is held through decoding and submission, not just the socket read.
+    let Some(_body_budget) = jobs.try_reserve_body(length) else {
+        return respond(&mut write, "503 Service Unavailable", "text/plain", &[]).await;
+    };
     if head.expects_continue() {
         http::send_continue(&mut write).await.map_err(write_error)?;
     }
@@ -327,10 +338,13 @@ async fn respond<W: AsyncWrite + Unpin>(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), AppError> {
-    http::write_response(writer, status_line, content_type, body)
-        .await
-        .map_err(write_error)?;
-    writer.shutdown().await.map_err(write_error)
+    timeout(REQUEST_TIMEOUT, async {
+        http::write_response(writer, status_line, content_type, body).await?;
+        writer.shutdown().await
+    })
+    .await
+    .map_err(|_| AppError::timeout("a client did not receive its response in time"))?
+    .map_err(write_error)
 }
 
 fn write_error(error: std::io::Error) -> AppError {

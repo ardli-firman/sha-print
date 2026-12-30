@@ -86,6 +86,54 @@ impl Shared {
 }
 
 #[tokio::test]
+async fn server_limits_live_connections_and_recovers_when_a_slot_closes() {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{sleep, timeout, Duration, Instant};
+    let shared = Shared::start(&["Zebra"]).await;
+    let address = ("127.0.0.1", shared.endpoint.bound_address().unwrap().port());
+    let mut connections = Vec::new();
+    for _ in 0..16 {
+        connections.push(TcpStream::connect(address).await.expect("connects"));
+    }
+
+    // Poll until the listener has accepted all 16 sockets and rejects an excess probe.
+    let reject_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut excess = TcpStream::connect(address)
+            .await
+            .expect("connects to backlog");
+        let mut byte = [0];
+        if matches!(
+            timeout(Duration::from_millis(250), excess.read(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < reject_deadline,
+            "excess connection did not close promptly once all 16 slots were occupied"
+        );
+        drop(excess);
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    drop(connections);
+
+    // Poll until the server observes the closed sockets and accepts a normal IPPS query again.
+    let recover_deadline = Instant::now() + Duration::from_secs(5);
+    let printers = loop {
+        match shared.client.post(&get_printers(1)).await {
+            Ok((200, body)) if status_code(&body) == 0x0000 => break advertised_printers(&body),
+            _ if Instant::now() < recover_deadline => sleep(Duration::from_millis(25)).await,
+            Ok((status, _)) => panic!("expected HTTP 200 after recovery, got {status}"),
+            Err(error) => panic!("server did not recover after slots closed: {error:?}"),
+        }
+    };
+    assert_eq!(printers, vec!["Zebra"]);
+    shared.runtime.shutdown().await.expect("stops cleanly");
+}
+
+#[tokio::test]
 async fn a_client_sees_exactly_the_shared_printers() {
     let shared = Shared::start(&["Zebra", "Canon"]).await;
 
