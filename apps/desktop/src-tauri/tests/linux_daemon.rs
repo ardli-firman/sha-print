@@ -1404,12 +1404,12 @@ exit 0
         .expect("spawns cupsd");
 
     for _ in 0..50 {
-        if std::net::TcpStream::connect(("127.0.0.1", cups_port)).is_ok() {
+        if cups_sock.exists() && std::net::TcpStream::connect(("127.0.0.1", cups_port)).is_ok() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let cups_server = format!("127.0.0.1:{cups_port}");
+    let cups_server = cups_sock.to_string_lossy().into_owned();
     let cups_endpoint =
         shaprint_desktop::adapters::printers::cups::CupsServerEndpoint::parse(&cups_server);
 

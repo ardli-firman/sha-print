@@ -1207,7 +1207,7 @@ mod tests {
 
                 Self {
                     dir,
-                    endpoint: CupsServerEndpoint::parse(&format!("127.0.0.1:{port}")),
+                    endpoint: CupsServerEndpoint::parse(&sock.to_string_lossy()),
                     child,
                 }
             }
@@ -1332,7 +1332,13 @@ mod tests {
         let job_id = submitter
             .submit(&PrinterName::parse("USB_LaserJet").expect("valid"), job)
             .await
-            .expect("submits PWG Raster job to CUPS");
+            .unwrap_or_else(|err| {
+                let error_log = std::fs::read_to_string(cupsd.dir.join("logs/error_log"))
+                    .unwrap_or_else(|e| format!("<unreadable error_log: {e}>"));
+                panic!(
+                    "submits PWG Raster job to CUPS: {err:?}\n--- cupsd error_log ---\n{error_log}"
+                );
+            });
         assert!(job_id >= 1);
 
         // Submitting a truncated PWG Raster payload returns InvalidInput.

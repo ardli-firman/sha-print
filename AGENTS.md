@@ -20,6 +20,12 @@ bun run typecheck && bun run test
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
+Cargo remains the default. For optional Nextest verification, see `apps/desktop/README.md`.
+From the repository root, `make test-nextest` includes Cargo doctests and `make bench-nextest`
+compares three warm runs per runner. Report integration-only timings separately. Keep tests
+sharing CUPS or native spooler state in the Nextest `spooler` group because process-local
+mutexes do not synchronize separate Nextest processes. Run ignored native checks separately.
+
 A feature or bug fix is not done until the changed surface was actually exercised (launched app, real command, reproduced-then-fixed bug), not just compiled.
 
 ## Conventions
