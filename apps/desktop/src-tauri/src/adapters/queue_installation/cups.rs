@@ -184,6 +184,17 @@ impl CupsQueueInstaller {
                 if q.server_address() == request.server_address()
                     && q.printer_name() == request.printer() =>
             {
+                let active_jobs = query_cups_active_jobs(&endpoint, &cups_name).map_err(|e| {
+                    SetupFailure::new(SetupFailureKind::SpoolerUnavailable, e.message())
+                })?;
+                if active_jobs > 0 {
+                    return Err(SetupFailure::new(
+                        SetupFailureKind::QueueBusy,
+                        format!(
+                            "CUPS queue '{cups_name}' has {active_jobs} pending print jobs; cancel or wait for them to finish before removing",
+                        ),
+                    ));
+                }
                 self.delete_destination(&endpoint, &cups_name)
             }
             _ => Err(SetupFailure::new(
