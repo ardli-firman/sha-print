@@ -109,6 +109,8 @@ pub enum SetupFailureKind {
     QueueBusy,
     /// The queue disappeared before the repair started.
     QueueNotFound,
+    /// An existing Windows Firewall rule or policy conflicts with Server Sharing.
+    FirewallRuleConflict,
 }
 
 /// Exit code the helper uses for the first failure kind. Codes start above the values the C runtime
@@ -117,7 +119,7 @@ const FIRST_FAILURE_EXIT_CODE: i32 = 10;
 
 impl SetupFailureKind {
     /// Every kind, in a fixed order.
-    pub const ALL: [SetupFailureKind; 10] = [
+    pub const ALL: [SetupFailureKind; 11] = [
         SetupFailureKind::Unsupported,
         SetupFailureKind::PermissionDenied,
         SetupFailureKind::InvalidRequest,
@@ -128,6 +130,7 @@ impl SetupFailureKind {
         SetupFailureKind::Other,
         SetupFailureKind::QueueBusy,
         SetupFailureKind::QueueNotFound,
+        SetupFailureKind::FirewallRuleConflict,
     ];
 
     /// The stable id used by logs and by the helper's own diagnostics.
@@ -143,6 +146,7 @@ impl SetupFailureKind {
             SetupFailureKind::Other => "other",
             SetupFailureKind::QueueBusy => "queue-busy",
             SetupFailureKind::QueueNotFound => "queue-not-found",
+            SetupFailureKind::FirewallRuleConflict => "firewall-rule-conflict",
         }
     }
 
@@ -165,6 +169,7 @@ impl SetupFailureKind {
                 SetupFailureKind::Other => 7,
                 SetupFailureKind::QueueBusy => 8,
                 SetupFailureKind::QueueNotFound => 9,
+                SetupFailureKind::FirewallRuleConflict => 10,
             }
     }
 
@@ -189,7 +194,8 @@ impl SetupFailureKind {
             | SetupFailureKind::QueueRejected
             | SetupFailureKind::ExistingQueueConflict
             | SetupFailureKind::QueueBusy
-            | SetupFailureKind::QueueNotFound => ErrorCode::InvalidState,
+            | SetupFailureKind::QueueNotFound
+            | SetupFailureKind::FirewallRuleConflict => ErrorCode::InvalidState,
             SetupFailureKind::TimedOut => ErrorCode::Timeout,
             SetupFailureKind::Other => ErrorCode::Internal,
         }
@@ -227,6 +233,9 @@ impl SetupFailureKind {
             }
             SetupFailureKind::QueueNotFound => {
                 "the printer queue no longer exists. Refresh My printers and install it again."
+            }
+            SetupFailureKind::FirewallRuleConflict => {
+                "an existing ShaPrint Windows Defender Firewall rule is disabled, restricted, or blocked by policy. Review or re-enable it in Windows Defender Firewall (or contact your administrator), then try again."
             }
         }
     }

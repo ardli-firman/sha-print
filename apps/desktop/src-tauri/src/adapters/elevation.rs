@@ -1567,7 +1567,7 @@ mod windows {
             InboundFirewallStatus::Allowed => return Ok(()),
             InboundFirewallStatus::BlockedByRule | InboundFirewallStatus::BlockedByPolicy => {
                 return Err(SetupFailure::new(
-                    SetupFailureKind::Other,
+                    SetupFailureKind::FirewallRuleConflict,
                     "Windows firewall policy blocks Server Sharing; contact your administrator",
                 ));
             }
@@ -1581,11 +1581,11 @@ mod windows {
         )? {
             Some(0) => Ok(()),
             Some(4) | Some(5) => Err(SetupFailure::new(
-                SetupFailureKind::Other,
+                SetupFailureKind::FirewallRuleConflict,
                 "Windows firewall policy blocks Server Sharing; contact your administrator",
             )),
             Some(6) => Err(SetupFailure::new(
-                SetupFailureKind::Other,
+                SetupFailureKind::FirewallRuleConflict,
                 "an existing ShaPrint Windows firewall rule is disabled or restricted; review or re-enable it in Windows Defender Firewall",
             )),
             _ => Err(SetupFailure::new(
