@@ -118,9 +118,9 @@ None.
 - [ ] No secrets committed; new build artifacts and generated files are ignored
 - [ ] Linked issue uses the right keyword for the base branch
 
-## Reviewer / agent mentions
+## Reviewer mentions
 
-<!-- Optional: request the review agent with `@ebra-reviewer review`, or @ the human reviewer. -->
+<!-- Optional: @ a human reviewer. -->
 
 ## Notes for reviewers
 

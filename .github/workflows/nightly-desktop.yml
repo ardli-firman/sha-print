@@ -17,167 +17,179 @@ concurrency:
   group: nightly-desktop-release
   cancel-in-progress: false
 
-jobs:
-  build-and-release-nightly:
-    name: Build & Release Nightly Desktop (Windows)
-    runs-on: windows-latest
-    environment: release
-    permissions:
-      contents: write
+permissions:
+  contents: read
 
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+      version: ${{ steps.target.outputs.version }}
+      tag: ${{ steps.target.outputs.tag }}
     steps:
-      - name: Checkout repository
+      - &history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Setup Bun
+      - &bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - name: Resolve reachable commit and increasing version
+        id: target
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          [[ -z "$SOURCE_SHA" || "$SOURCE_SHA" =~ ^[a-fA-F0-9]{4,40}$ ]] || exit 1
+          sha=$(bun run scripts/nightly/index.ts resolve-commit --source-sha "$SOURCE_SHA" | jq -er .sha)
+          version=$(bun run scripts/nightly/index.ts resolve-version --commit-sha "$sha" --run-number "$GITHUB_RUN_NUMBER")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          jq -er '"version=\(.version)","tag=\(.tag)"' <<< "$version" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+  frontend:
+    needs: resolve
+    runs-on: windows-latest
+    steps:
+      - &source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - *bun
+      - &prepare
+        name: Apply dispatch revision's automation to the selected commit
+        shell: bash
+        env:
+          NIGHTLY_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+            git restore --source="$GITHUB_SHA" -- scripts/nightly
+          fi
+          bun run scripts/nightly/index.ts prepare-build --version "$NIGHTLY_VERSION"
+      - &bun-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'apps/desktop/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - &install
+        name: Install frontend dependencies
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          if [[ -f ../../bun.lock || -f bun.lock || -f bun.lockb || -f ../../bun.lockb ]]; then
+            bun install --frozen-lockfile
+          else
+            bun install
+          fi
+      # The Tauri beforeBuildCommand runs tsc and Vite in the package job.
+      - name: Frontend tests
+        working-directory: apps/desktop
+        run: bun run test
+
+  rust:
+    needs: resolve
+    runs-on: windows-latest
+    steps:
+      - *source
+      - *bun
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: desktop-debug
           workspaces: apps/desktop/src-tauri
+      - *prepare
+      - name: Lint
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Rust tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test
 
-      - name: Resolve and verify commit reachability
-        id: resolve-commit
+  package:
+    needs: resolve
+    runs-on: windows-latest
+    environment: release
+    steps:
+      - *source
+      - *bun
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-release-${{ runner.os }}
+          workspaces: apps/desktop/src-tauri
+      - *prepare
+      - *bun-cache
+      - *install
+      - name: Typecheck, build and sign NSIS installer
+        working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bun run tauri build --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-nsis-${{ needs.resolve.outputs.version }}
+          path: apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+
+  publish:
+    needs: [resolve, frontend, rust, package]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TARGET_SHA: ${{ needs.resolve.outputs.sha }}
+      NIGHTLY_VERSION: ${{ needs.resolve.outputs.version }}
+      NIGHTLY_TAG: ${{ needs.resolve.outputs.tag }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - *history
+      - *bun
+      - uses: actions/download-artifact@v4
+        with:
+          name: nightly-nsis-${{ needs.resolve.outputs.version }}
+          path: installer
+      - name: Prepare notes and validate signed updater assets
         shell: bash
+        env:
+          SETTINGS_RISK: ${{ inputs.settings_risk }}
         run: |
-          RESULT=$(bun run scripts/nightly/index.ts resolve-commit --source-sha "${{ inputs.source_sha }}")
-          echo "Commit result: $RESULT"
-          SHA=$(echo "$RESULT" | jq -r '.sha')
-          SHORT_SHA=$(echo "$RESULT" | jq -r '.shortSha')
-          echo "TARGET_SHA=$SHA" >> "$GITHUB_ENV"
-          echo "TARGET_SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
-
-      - name: Resolve unique increasing SemVer version
-        id: resolve-version
-        shell: bash
-        run: |
-          VERSION_RESULT=$(bun run scripts/nightly/index.ts resolve-version --commit-sha "$TARGET_SHA" --run-number "${{ github.run_number }}")
-          echo "Version result: $VERSION_RESULT"
-          VERSION=$(echo "$VERSION_RESULT" | jq -r '.version')
-          TAG=$(echo "$VERSION_RESULT" | jq -r '.tag')
-          echo "NIGHTLY_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "NIGHTLY_TAG=$TAG" >> "$GITHUB_ENV"
-
-      - name: Generate release notes
-        shell: bash
-        run: |
-          SETTINGS_FLAG=""
-          if [ "${{ inputs.settings_risk }}" = "true" ]; then
-            SETTINGS_FLAG="--settings-risk"
-          fi
-          bun run scripts/nightly/index.ts generate-notes \
-            --version "$NIGHTLY_VERSION" \
-            --source-sha "$TARGET_SHA" \
-            $SETTINGS_FLAG \
-            --out-file release-notes.md \
-            --github-env-file "$GITHUB_ENV"
-
-      - name: Backup nightly scripts for checkout
-        shell: bash
-        run: |
-          mkdir -p ../_scripts_backup
-          cp -r scripts/nightly ../_scripts_backup/
-
-      - name: Check out selected commit for build
-        shell: bash
-        run: |
-          echo "Checking out exact commit: $TARGET_SHA"
-          git checkout "$TARGET_SHA"
-          # Restore nightly automation scripts on historical checkout
-          mkdir -p scripts
-          cp -r ../_scripts_backup/nightly scripts/
-
-      - name: Tag source commit
+          flags=()
+          if [[ "$SETTINGS_RISK" == true ]]; then flags+=(--settings-risk); fi
+          bun run scripts/nightly/index.ts generate-notes --version "$NIGHTLY_VERSION" \
+            --source-sha "$TARGET_SHA" "${flags[@]}" --out-file release-notes.md
+          bun run scripts/nightly/installer.ts
+      - name: Tag verified source and publish prerelease
         shell: bash
         run: |
           bash scripts/nightly/tag-source.sh
           git push origin "$NIGHTLY_TAG"
-
-      - name: Prepare build configuration (version and nightly feed endpoint)
-        shell: bash
-        run: |
-          bun run scripts/nightly/index.ts prepare-build \
-            --version "$NIGHTLY_VERSION" \
-            --endpoint "https://github.com/ardli-firman/sha-print/releases/download/nightly/latest.json"
-
-      - name: Install frontend dependencies
-        working-directory: apps/desktop
-        run: bun install
-
-      - name: Verify frontend (typecheck & test)
-        working-directory: apps/desktop
-        run: |
-          bun run typecheck
-          bun run test
-
-      - name: Verify Rust (format, lint, test)
-        working-directory: apps/desktop/src-tauri
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-
-      - name: Build Tauri Desktop (NSIS & Signed Update Bundles)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: apps/desktop
-          tagName: ${{ env.NIGHTLY_TAG }}
-          releaseName: 'ShaPrint ${{ env.NIGHTLY_TAG }} (Nightly)'
-          releaseBody: ${{ env.RELEASE_BODY }}
-          releaseDraft: true
-          prerelease: true
-
-      - name: Publish Nightly Prerelease
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          echo "Publishing prerelease $NIGHTLY_TAG from draft"
+          gh release create "$NIGHTLY_TAG" --verify-tag --draft --prerelease \
+            --title "ShaPrint $NIGHTLY_TAG (Nightly)" --notes-file release-notes.md \
+            installer/*-setup.exe installer/*-setup.exe.sig installer/latest.json
           gh release edit "$NIGHTLY_TAG" --draft=false --prerelease
 
-      - name: Locate updater metadata
-        id: locate-updater-metadata
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          # Locate latest.json produced by tauri build
-          METADATA_PATH=$(find apps/desktop/src-tauri/target/release -name "latest.json" -type f | head -n 1)
-          if [ -z "$METADATA_PATH" ]; then
-            echo "latest.json not found in target; downloading from published release $NIGHTLY_TAG"
-            gh release download "$NIGHTLY_TAG" -p "latest.json" -D .temp-metadata
-            METADATA_PATH=".temp-metadata/latest.json"
-          fi
-          echo "Found metadata at: $METADATA_PATH"
-          echo "METADATA_PATH=$METADATA_PATH" >> "$GITHUB_ENV"
-
       - name: Update Nightly Feed Holder
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           bun run scripts/nightly/index.ts update-feed \
-            --latest-json "$METADATA_PATH" \
+            --latest-json installer/latest.json \
             --tag "$NIGHTLY_TAG" \
             --feed-tag "nightly"
 
       - name: Prune old nightly releases (retain 10 newest)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           bun run scripts/nightly/index.ts prune-releases \
