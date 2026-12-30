@@ -100,15 +100,17 @@ where
     }
 }
 
-fn wait_for_job_count(received: &ReceivedJobs, count: usize) {
+fn wait_for_job_count(cups: &IsolatedCupsd, received: &ReceivedJobs, count: usize) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if received.0.lock().unwrap().len() >= count {
             return;
         }
         if std::time::Instant::now() > deadline {
+            let error_log = std::fs::read_to_string(cups.dir.join("logs/error_log"))
+                .unwrap_or_else(|e| format!("<unreadable error_log: {e}>"));
             panic!(
-                "timed out waiting for {count} job(s) at the Server; got {}",
+                "timed out waiting for {count} job(s) at the Server; got {}\n--- cupsd error_log ---\n{error_log}",
                 received.0.lock().unwrap().len()
             );
         }
@@ -510,7 +512,7 @@ async fn linux_assembled_guided_troubleshooting_journey_qualifies_the_user_flow(
         .expect("sends test print");
     record(&sent);
     assert_eq!(sent.submission.as_deref(), Some("accepted"));
-    wait_for_job_count(&received, 1);
+    wait_for_job_count(&cupsd, &received, 1);
     {
         let jobs = received.0.lock().unwrap();
         assert_eq!(jobs[0].0, server_printer);
@@ -549,7 +551,7 @@ async fn linux_assembled_guided_troubleshooting_journey_qualifies_the_user_flow(
         retried.user_symptom, None,
         "a retry clears the earlier classification"
     );
-    wait_for_job_count(&received, 2);
+    wait_for_job_count(&cupsd, &received, 2);
     let confirmed = control
         .confirm_test_print(session_id, "correct", None)
         .await
